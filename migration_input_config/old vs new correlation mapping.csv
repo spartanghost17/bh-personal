@@ -1,0 +1,157 @@
+New Correlation Spreadsheet Columns,,,,,,Old Correlation Spreadsheet Columns,,Comments,,Data Cleansing Columns
+,,,,,,,,,,
+Column number,CHECK,,,,,,,,,
+2,General Pipeline Data,,"Period
+(Month & Yr)",,,Period       (Yr & Qtr),,"Period should be in date format mm-yyyy, previous correlation spreadsheets will have year then Quarter. 
+If Q1 set to Jan, if Q2 set to April, If Q3 Set to July, if Q4 set to October. Keep the year as is. ",,Yes
+3,,,Region,,,,,Not given in previous correlation. ,,
+4,,,Top Client Customer Name,,,,,Not given in previous correlation. ,,
+5,,,Client Entity,,,Client Entity,,,,Yes
+6,,,Line Details,,,Line Details,,,,
+7,,,Launch and Receive names,,,Launch and Receive names ,,,,
+,,,,,,Metric or Imperial,,Not given in new correlation spreadsheet. All dig data needs to be in metric to upload into the database. If this is set to imperial in the old correlation spreadsheet we will need to convert to metric. ,,
+,,,,,,Pipeline Length to calculate defects/mile or km                  (only enter value not the units) ,,Not required for new correlation spreadsheet. ,,
+8,,,Inspection technology used,,,"Inspection technology used      (MFL4, MFL3 or Vectra etc)",,,,Yes
+9,,,PPS Contract# (123456_20A),,,GE Contract#        (as format       123456_20A) ,,,,
+10,,,Pipeline Diameter,in,,Pipeline Diameter (integer only & in inches),,"6, 8 10 and 12 "" diameters from the previous correlation may need to be corrected to 6.625, 8.625, 10.75 and 12.75",,Yes
+11,,,ILI Received Date,,,ILI Receive Date ,,,,
+12,,,ILI Report Date,,,ILI Report Received Date ,,,,
+13,Dig Validation NDE field,NDE  GENERAL INFORMATION,NDE Report Date,,,NDE Report Date ,,,,
+14,,,NDE Report # / NDE File Name,,,Report Number  (field reference report etc),,,,
+15,,,Feature ID,,,,,Not given in previous correlation. ,,
+16,,,NDE Company,,,Vendor  (NDE company),,,,
+17,,,Pipe Type,,,"SW type (DSAW, ERW, etc) ",,Must match one of the drop down options in the new correlation spreadsheet,,Yes
+18,,,NDE Feature Type,,,Defect Type ? Derived from the NDE report and/or photographs (see 'defect type' tab for formatting and all entries),,"Must match one of the drop down options in the new correlation spreadsheet, previous correlation will include INT or EXT for metal loss, this is not required for this column in the new correlarion, EXT ML and INT ML will just be Metal Loss",,Yes
+19,,,Feature Associations,,,,,"Will need to try and read this from the defect type columns. For example Dent w/ML, Feature Type would be Dent, feature association would be Metal Loss",,Yes
+20,,,"Type of Repair
+(if any)",,,Type of Repair     (if any),,,,
+21,,,In-The-Ditch Equipment,,,In-The-Ditch Equipment,,,,
+22,,,Weld Associations,,,Whether the defect is adjacent to a GW       (within ñ150mm) ,,"If previous correlation has 1 in GW, then set new correlation to Near GWD. If previous correlation has 1 in SW, then set new correlation to Near SWD. ",,Yes
+,,,,,,Whether the defect is adjacent to a SW         (within ñ50mm) ,,,,Yes
+23,,,Distance from GW to defect,(mm),,Distance from GW to Cluster (only enter value not the units) ,,,,
+24,,,NDE Cluster Orientation,HH:MM,,Cluster Orientation  (convert to hours with decimal - do not enter as hrs:min) ,,Will have to convert decimal degrees to hrs:mins,,
+25,,,Cluster Orientation (deg),,,,,Not required - macro will calculate from hrs:mins,,
+26,,,Actual Wall Thickness,(mm),,Actual Wall Thickness (inches or mm - only enter value not the units),,"If in inches, will need to be converted to mm",,
+27,,,Steel Grade,(Use ILI steel grade if NDE is not available),,,,Not an input in the old correlation spreadsheet. ,,
+28,,,ID/OD location,,,"INT/EXT  (put EXT, INT or MID - leave blank if not known)",,"EXT - External, INT - Internal, MID - Mid-Wall ",,Yes
+29,,NDE Peak Depth values,NDE Peak Depth,(mm),,,,,,
+30,,,NDE Peak Depth % (Initial),,,Actual Peak Depth %     (as given by initial NDE),,,,
+31,,,"NDE Peak Depth %
+(Re-assessed)",,,Actual Peak Depth % (using actual wall thickness and/or correction to NDE field depth),,Moved position of cell in old correlation spreadheet its located after Cluster PSR,,
+,,,,,,CLUSTER POF Category   (7 categories - see POF calculator),,Not required in the new correlation,,
+32,,NDE Cluster Information,NDE CLUSTER Length,(mm),,CLUSTER Length   (inches or mm - only enter value not the units),,,,
+33,,,NDE CLUSTER Width,(mm),,CLUSTER Width    (inches or mm - only enter value not the units),,,,
+34,,,"NDE CLUSTER
+PSR",,,CLUSTER PSR                   (leave blank if not known) ,,,,
+35,,NDE Peak Information,NDE Peak POF Category,,,DEFECT POF Category,,not required - will run macro to calculate,,
+36,,,"NDE Peak
+Length",(mm),,DEFECT Length (inches or mm - only enter value not the units),,,,
+37,,,"NDE Peak
+Width",(mm),,DEFECT Width  (inches or mm - only enter value not the units),,,,
+38,ILI Defect Data - AS REPORTED,ILI GENERAL INFORMATION,Girth weld # ,,,Girth weld # ,,,,
+39,,,Box ID,,,,,Not given in previous correlation. ,,
+40,,,Absolute Distance to Peak,(m),,Absolute Distance Launch to Defect / Cluster           (ft or m - only enter value not the units),,,,
+41,,,ILI Defect Type,,,Defect Type          (see 'defect type' tab for formatting and all entries),,"Must match one of the drop down options in the new correlation spreadsheet, previous correlation will include INT or EXT for metal loss, this is not required for this column in the new correlarion, EXT ML and INT ML will just be Metal Loss",,Yes
+42,,,Defect Associations,,,,,"Will need to try and read this from the defect type columns. For example Dent w/ML, Feature Type would be Dent, feature association would be Metal Loss",,Yes
+43,,,Data Format,,,Data Format,,,,Yes
+44,,,Sizing Model,,,Sizing Model,,,,Yes
+45,,,Tool Speed,m/s,,Tool Speed (ft/s or m/s - only enter value not the units),,need to convers to m/s if its in imperial,,
+46,,,Data Quality Issues,Select Multiple,,,,Not given in previous correlation. ,,
+47,,,Relative Distance from GW to Peak,m,,Relative Distance from GW to Defect / Cluster                   (ft or m - only enter value not the units),,,,
+48,,,ILI Cluster Orientation,HH:MM,,Defect / Cluster Orientation (convert to hours with decimal - do not enter as hrs:min)  ,,need to be converted from hours decimal to hrs:min,,
+49,,,Cluster Orientation (deg),,,,,"not needed, will run macro to calculate from hrs:mins",,
+50,,,Nominal Wall Thickness (I),(mm),,Nominal Wall Thickness (inches or mm - only enter value not the units),,convert inches to mm if imperial,,
+51,,,INT/EXT (I),,,INT/EXT ,,"EXT - External, INT - Internal, MID - Mid-Wall ",,Yes
+52,,,Spec Type,,,HR or SHR Reported,,"needs to match the drop down list: MFL - HR, MFL - SHR, MFL -SHR+",,Yes
+53,,,Manual or Auto sizing,,,Manual or Auto sizing? (enter 'MAN' or 'AUTO'),,"Needs to match the drop down list: Manual, Auto",,Yes
+54,,DEPTH,ILI Peak Depth (%),,,Peak Depth (%),,,,
+55,,ILI Cluster Information,ILI CLUSTER Length,(mm),,CLUSTER Length      (inches or mm - only enter value not the units),,,,
+56,,,ILI CLUSTER Width,(mm),,CLUSTER Width      (inches or mm - only enter value not the units),,,,
+57,,, ILI CLUSTER PSR,,,CLUSTER PSR                   (leave blank if not known) ,,,,
+58,,ILI Peak Information,ILI Peak POF Category,,,,,"not required, macro will calculate based on length and width",,
+59,,,"ILI Peak
+Length",(mm),,DEFECT Length      (inches or mm - only enter value not the units),,,,
+60,,,"ILI Peak
+Width",(mm),,DEFECT Width      (inches or mm - only enter value not the units),,,,
+61,,,Signal Measures,,,,,Not given in previous correlation. ,,
+62,,,Signal Data File,,,,,Not given in previous correlation. ,,
+63,ILI REPORTED DIMENSIONS -  NDE FIELD DIMENSIONS,,"Residual Depth Error %
+(ILI-field NWT) ",,,Residual Depth Error %           (ILI-field) ,,not required - calculation,,
+64,,,"Residual Depth Error %
+(ILI-field Re-assessed) ",,,Initial Tolerance spec applied                    (Use 10 for MFL3/4 metal loss & contractual specs for DENTS/CRACKS/TFI ETC),,not required - calculation,,
+65,,Spec @90%,POF Tolerance + In-Field Error,0.9,,In Spec. / Out of Spec.,,not required - calculation,,
+66,,,In Spec. / Out of Spec.,0.9,,,,not required - calculation,,
+67,,Spec @80%,POF Tolerance + In-Field Error,0.8,,,,not required - calculation,,
+68,,,In Spec. / Out of Spec.,0.8,,,,not required - calculation,,
+,,,,,,Residual CLUSTER Length          (ILI - Field),,Not required in the new correlation,,
+,,,,,,Residual CLUSTER Width          (ILI - Field),,Not required in the new correlation,,
+,,,,,,Residual CLUSTER PSR           (ILI - Field),,Not required in the new correlation,,
+,,,,,,Residual DEFECT Length         (ILI - Field),,Not required in the new correlation,,
+,,,,,,Residual DEFECT Width           (ILI - Field),,Not required in the new correlation,,
+69,ILI Defect Data - REASSESSED,INFO,Nominal Wall Thickness,,,Nominal Wall Thickness (inches or mm - only enter value not the units),,,,
+70,,,INT/EXT,,,INT/EXT ,,,,Yes
+71,,DEPTH,ILI HR (Axial) Peak Depth (%),,,ILI HR Peak Depth (%),,,,
+72,,,"ILI SHR  (Radial)
+Peak Depth (%)",,,ILI SHR Peak Depth (%),,,,
+73,,,"ILI Final
+Peak Depth (%)",,,,,"If SHR peak depth is populated use this, if SHR peak depth is blank",,
+74,,LENGTH & WIDTH,Peak LENGTH Reassessed,(mm),,DEFECT Length      (inches or mm - only enter value not the units),,moved position - after cluster PSR in old correlation,,
+75,,,Peak WIDTH Reassessed,(mm),,DEFECT Width      (inches or mm - only enter value not the units),,moved position - after cluster PSR in old correlation,,
+76,,,Re-assessed Signal Measures,,,,,Not given in previous correlation. ,,
+77,,,CLUSTER Length Reassessed,(mm),,CLUSTER Length      (inches or mm - only enter value not the units),,,,
+78,,,"CLUSTER Width
+Reassessed",(mm),,CLUSTER Width      (inches or mm - only enter value not the units),,,,
+79,,,CLUSTER PSR,,,CLUSTER PSR                   (leave blank if not known) ,,,,
+80,NDE-ILI RE-ASSESSED,,Final Depth Residual Depth %          (ILI - field) ,,,POF Tolerance spec applied with API measurement error,,not required - calculation,,
+81,,Spec @ 90%, In Spec. / Out of Spec. ,0.9,,HR Residual Depth %          (ILI - field) ,,not required - calculation,,
+82,,Spec @80%, In Spec. / Out of Spec. ,0.8,,HR               In Spec. / Out of Spec. ,,not required - calculation,,
+,,,,,,SHR Residual Depth %          (ILI - field) ,,not required - calculation,,
+,,,,,,SHR               In Spec. / Out of Spec. ,,not required - calculation,,
+,,,,,,Residual CLUSTER Length         (ILI - Field),,not required - calculation,,
+,,,,,,Residual CLUSTER Width         (ILI - Field),,not required - calculation,,
+,,,,,,Residual CLUSTER    PSR             (ILI - field) ,,not required - calculation,,
+,,,,,,Residual DEFECT Length          (ILI - Field),,not required - calculation,,
+,,,,,,Residual DEFECT Width             (ILI - Field),,not required - calculation,,
+83,ILI Root Cause Analysis,Error Codes,Main RCA Category,,,,,Not given in the old correlation - we can map the Main RCA error with the RCA category,,
+84,,,Main RCA Error,,,Main RCA Error               (causing reported to be out of tolerance - see 'error codes' tab for formatting and all entries),,Will have to map the RCA errors with the new drop down menu. ,,Yes
+85,,,Secondary RCA Error,,,,,Not given in the old correlation,,
+86,,Comments,Outlier Root Cause Comment,,,Outlier Root Cause Comment,,moved position - was the last column in the old correlation spreadsheet,,
+87,Defect Morphology,,Morphology Category,,,,,Not given in the old correlation,,
+88,,,Sub-Classification Type,,,,,Not given in the old correlation,,
+89,,,ILI Signal Tags,,,,,Not given in the old correlation,,
+90,"Initial Performance
+(Use client requested POS certainity 80% or 90%)",,POD (I),,,,,These will have to be completed manually - or we can try and create a macro. ,,
+91,,,POI (I),,,,,These will have to be completed manually - or we can try and create a macro. ,,
+92,,,POS (I),90.00%,,,,These will have to be completed manually - or we can try and create a macro. ,,
+93,"Re-assessed Performance
+(Use client requested certainity POS 80% or 90%)",,POD,,,,,These will have to be completed manually - or we can try and create a macro. ,,
+94,,,POI,,,,,These will have to be completed manually - or we can try and create a macro. ,,
+95,,,POS,90.00%,,,,These will have to be completed manually - or we can try and create a macro. ,,
+,,,,,,Outside of        +/-10 but within POF Tolerance & API 1163 measurement error,,Not required in the new correlation,,
+,,,,,,Defect Morphology  if below tool spec put MOR - B. SPEC,,Not required in the new correlation,,
+,,,,,,ILI Reported Automatic Measuring Error,,Not required in the new correlation,,
+,,,,,,Tool overspeed within speed tolerance spec,,Not required in the new correlation,,
+,,,,,,Incorrect WT used in ILI reported,,Not required in the new correlation,,
+,,,,,,ILI Analyst Error - Manual Sizing Error   ,,Not required in the new correlation,,
+,,,,,,Incorrect standing background field level - no correction / incorrect correction,,Not required in the new correlation,,
+,,,,,,"Pipe Type - steel grade, dirty steel, Heavy SLS etc",,Not required in the new correlation,,
+,,,,,,Location of defect - at fixture or fitting. Under casing etc.,,Not required in the new correlation,,
+,,,,,,Manufacturing Defect,,Not required in the new correlation,,
+,,,,,,Mechanical Defect,,Not required in the new correlation,,
+,,,,,,Feature Ext/int Misclassification ,,Not required in the new correlation,,
+,,,,,,Feature Mismatch  (No Match / Match In/out  spec),,Not required in the new correlation,,
+,,,,,,False negative       Below Spec / Above Spec (reason),,Not required in the new correlation,,
+,,,,,,False positive            ILI < 10% / ILI >=10% (reason),,Not required in the new correlation,,
+,,,,,,NDE measurement error ,,Not required in the new correlation,,
+,,,,,,ILI Algorithm error ,,Not required in the new correlation,,
+,,,,,,ILI Algorithm error ,,Not required in the new correlation,,
+,,,,,,SHR improvement HR - out      SHR - In,,Not required in the new correlation,,
+,,,,,,Tool Error (debris/finger or gain) ,,Not required in the new correlation,,
+,,,,,,Previously Repaired Feature,,Not required in the new correlation,,
+,,,,,,Unknown                full RCA done but unable to find error,,Not required in the new correlation,,
+,,,,,,Insufficient NDE info        full RCA not possible,,Not required in the new correlation,,
+,,,,,,Clustering Differences (between the ILI and NDE) ,,Not required in the new correlation,,
+,,,,,,Dent tolerances under constraint,,Not required in the new correlation,,
+,,,,,,GEOMETRY FEATURES,,Not required in the new correlation,,
+,,,,,,ML ASSOCIATION OF GEOM FEATURES,,Not required in the new correlation,,
+,,,,,,ML/MFG/CRACK SWA/SWF/LOF etc,,Not required in the new correlation,,
