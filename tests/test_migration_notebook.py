@@ -1,0 +1,440 @@
+"""Exercise the delivered notebook directly, without Excel or hidden kernel state.
+
+Run: .venv/Scripts/python.exe -m unittest discover -s tests -v
+"""
+import ast
+import contextlib
+import copy
+import io
+import json
+import tempfile
+import unittest
+from dataclasses import replace
+from datetime import datetime, time
+from pathlib import Path
+from unittest.mock import patch
+
+from openpyxl import Workbook, load_workbook
+
+ROOT = Path(__file__).resolve().parents[1]
+NOTEBOOK = ROOT / 'src/notebook/digdb_discovery_cleansing_and_migration_sizing_v5_85-full-migration.ipynb'
+
+
+class MigrationRegressionTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.notebook = json.loads(NOTEBOOK.read_text(encoding='utf-8'))
+        cls.ns = {'__name__': 'migration_regression'}
+        with contextlib.redirect_stdout(io.StringIO()):
+            for i, cell in enumerate(cls.notebook['cells']):
+                source = ''.join(cell['source'])
+                if cell['cell_type'] == 'code' and not source.startswith('migration_results ='):
+                    exec(compile(source, f'notebook_cell_{i}', 'exec'), cls.ns)
+        cls.authorities = cls.ns['load_authorities']()
+        cls.stage = cls.ns['extract_source'](cls.ns['PILOT_SOURCE'], cls.authorities)
+
+    def test_clean_notebook_has_no_shadowing_or_missing_module_import(self):
+        names = []
+        for cell in self.notebook['cells']:
+            source = ''.join(cell['source'])
+            if cell['cell_type'] == 'code':
+                names.extend(n.name for n in ast.parse(source).body if isinstance(n, ast.FunctionDef))
+                self.assertNotIn('from digdb.migration', source)
+                self.assertEqual(cell['outputs'], [])
+            else:
+                self.assertNotIn('\\n', source)
+        self.assertEqual(len(names), len(set(names)))
+
+    def test_all_target_columns_have_explicit_treatment(self):
+        specs = self.authorities['specs']
+        self.assertEqual({s['target_col'] for s in specs}, set(range(2, 96)))
+        self.assertTrue(all(s['category'] in {'direct', 'derived', 'macro-populated', 'intentionally blank'} for s in specs))
+
+    def test_kmi_counts_include_both_sheets(self):
+        self.assertEqual(sum(map(len, self.stage['contracts'].values())), 86)
+        self.assertEqual(len(self.stage['contracts']['452053_30G']), 6)
+        self.assertEqual(len(self.stage['contracts']['452055_26B']), 17)
+        self.assertEqual({r.source_sheet for r in self.stage['contracts']['452055_26B']},
+                         {'Excavation Correlation (ML)', 'Excavation Correlation (DENT)'})
+
+    def test_contextual_mapping_uses_ili_reassessed_dimensions(self):
+        record = self.stage['contracts']['452055_26B'][0]
+        self.assertEqual(record.bindings[74], 67)
+        self.assertEqual(record.bindings[75], 68)
+        self.assertEqual(record.bindings[50], 42)
+        self.assertEqual(record.bindings[69], 60)
+        self.assertEqual(record.bindings[36], 32)
+
+    def test_blank_ili_dimensions_are_flagged_without_nde_substitution(self):
+        record = self.stage['contracts']['452055_26B'][0]
+        plan = self.ns['plan_contract']([record], self.authorities)
+        for col in (74,75):
+            self.assertIsNone(plan['writes'][(6,col)]['value'])
+            self.assertTrue(any(r['issue_code']=='REASSESSED_ILI_DIMENSION_MISSING'
+                                and r['target_col']==col for r in plan['reviews']))
+
+    def test_legacy_peak_pof_requires_same_record_and_missing_calculation_inputs(self):
+        base = self.stage['contracts']['452055_26B'][0]
+        self.assertEqual(base.bindings[35],31)
+        values = list(base.values)
+        values[30],values[31],values[32] = 'PT',None,None
+        record = replace(base,values=tuple(values))
+        plan = self.ns['plan_contract']([record],self.authorities)
+        self.assertEqual(plan['peak_pof_fallbacks'][0]['value'],'PT')
+        self.assertEqual(plan['peak_pof_fallbacks'][0]['source_column'],31)
+        self.assertNotIn((6,35),plan['writes'])
+        values[31],values[32] = 1,2
+        self.assertEqual(self.ns['plan_contract']([replace(base,values=tuple(values))],self.authorities)['peak_pof_fallbacks'],[])
+        values[30],values[31] = 'Missing Info',None
+        self.assertEqual(self.ns['plan_contract']([replace(base,values=tuple(values))],self.authorities)['peak_pof_fallbacks'],[])
+
+    def test_legacy_peak_pof_restoration_is_validated_and_audited(self):
+        records,plan,matrix,events = self.validation_fixture()
+        values = list(records[0].values)
+        values[30],values[31],values[32] = 'GC',None,None
+        records[0] = replace(records[0], values=tuple(values))
+        plan = self.ns['plan_contract'](records,self.authorities)
+        matrix[6][35] = matrix[6][36] = None
+        events.append(dict(stage='legacy_peak_pof_restored',target_row=6,value='GC'))
+        result = self.ns['validate_output'](matrix,records,plan,events,self.authorities)
+        self.assertEqual(result['failures'],[])
+        audit = next(a for a in plan['audit'] if a['target_row']==6 and a['target_col']==35)
+        self.assertEqual(audit['source_column'],31)
+        self.assertEqual(audit['old_value'],'GC')
+        self.assertEqual(audit['treatment'],'LEGACY_PEAK_POF_RETAINED')
+        self.assertEqual(audit['persistence_status'],'MATCH')
+        self.assertTrue(any(r['issue_code']=='LEGACY_PEAK_POF_RETAINED' for r in plan['reviews']))
+        events[-1]['value']='PT'
+        result = self.ns['validate_output'](matrix,records,plan,events,self.authorities)
+        self.assertTrue(any(f['issue_code']=='LEGACY_POF_RESTORE_MISMATCH' for f in result['failures']))
+        matrix[6][34]=None
+        result = self.ns['validate_output'](matrix,records,plan,events,self.authorities)
+        self.assertTrue(any(f['issue_code']=='LEGACY_POF_NOT_RETAINED' for f in result['failures']))
+
+    def test_differing_source_headers_do_not_shift_context(self):
+        record = self.stage['contracts']['452055_26B'][0]
+        headers = list(record.headers)
+        headers.insert(12, 'Additional source identity')
+        bindings = self.ns['source_bindings'](headers, self.authorities['specs'])
+        self.assertEqual(bindings[74], 68)
+        self.assertEqual(bindings[75], 69)
+        self.assertEqual(bindings[50], 43)
+
+    def test_row_specific_values_and_contracts_are_preserved(self):
+        base = self.stage['contracts']['452055_26B'][0]
+        records = []
+        for i in range(3):
+            values = list(base.values)
+            for col, value in [(42, .25+i*.1), (60, .3+i*.1), (62, 20+i), (63, 40+i), (67, 2+i), (68, 3+i)]:
+                values[col-1] = value
+            records.append(replace(base, values=tuple(values), source_excel_row=100+i))
+        plan = self.ns['plan_contract'](records, self.authorities)
+        for i in range(3):
+            self.assertAlmostEqual(plan['writes'][(6+i, 50)]['value'], (.25+i*.1)*25.4)
+            self.assertAlmostEqual(plan['writes'][(6+i, 69)]['value'], (.3+i*.1)*25.4)
+            self.assertEqual(plan['writes'][(6+i, 73)]['value'], 40+i)
+            self.assertAlmostEqual(plan['writes'][(6+i, 74)]['value'], (2+i)*25.4)
+            self.assertEqual(plan['writes'][(6+i, 9)]['value'], base.contract_id)
+
+    def test_invalid_measurement_cannot_reach_vba(self):
+        base=self.stage['contracts']['452055_26B'][0]
+        values=list(base.values);values[41]='-'
+        record=replace(base,values=tuple(values))
+        with self.assertRaises(self.ns['MigrationFailure']) as error:
+            self.ns['plan_contract']([record],self.authorities)
+        self.assertEqual(error.exception.code,'NON_NUMERIC_SOURCE_MEASUREMENT')
+        self.assertIn('AP',str(error.exception))
+        self.assertIn('VBA not started',str(error.exception))
+
+    def test_unapproved_feature_cannot_be_accepted_as_other(self):
+        base=self.stage['contracts']['452055_26B'][0]
+        values=list(base.values);values[15]='unapproved feature'
+        with self.assertRaises(self.ns['MigrationFailure']) as error:
+            self.ns['plan_contract']([replace(base,values=tuple(values))],self.authorities)
+        self.assertEqual(error.exception.code,'TARGET_DROPDOWN_REVIEW_REQUIRED')
+
+    def test_hidden_rows_and_blank_gaps_are_not_dropped(self):
+        base = self.stage['contracts']['452055_26B'][0]
+        with tempfile.TemporaryDirectory(dir=ROOT) as folder:
+            path = Path(folder)/'hidden.xlsx'
+            book = Workbook()
+            sheet = book.active
+            sheet.title = 'Excavation Correlation'
+            for col, value in enumerate(base.headers, 1):
+                sheet.cell(4, col, value)
+            for row in (5, 300):
+                for col, value in enumerate(base.values, 1):
+                    if value is not None:
+                        sheet.cell(row, col, value)
+            sheet.row_dimensions[5].hidden = True
+            sheet.auto_filter.ref = 'A4:DD300'
+            book.save(path)
+            book.close()
+            stage = self.ns['extract_source'](path, self.authorities)
+            self.assertEqual([r.source_excel_row for r in stage['contracts'][base.contract_id]], [5, 300])
+
+    def test_new_schema_skips_legacy_resolution(self):
+        stage = self.ns['extract_source'](self.ns['TEMPLATE_PATH'], self.authorities)
+        self.assertEqual(stage['contracts'], {})
+        self.assertEqual(stage['skipped'], ['Excavation Correlation'])
+
+    def test_header_ambiguity_fails_instead_of_choosing_first(self):
+        record = self.stage['contracts']['452055_26B'][0]
+        headers = list(record.headers)
+        headers[0] = headers[1]
+        with self.assertRaises(self.ns['MigrationFailure']):
+            self.ns['source_bindings'](headers, self.authorities['specs'])
+
+    def test_exact_nothing_found_after_taxonomy(self):
+        for value in ['NOTHING FOUND', 'nothing found', 'Nothing Found', 'nOtHiNg FoUnD']:
+            for field in ('nde_feature_type', 'ili_defect_type'):
+                result = self.ns['transform_value'](field, value, field, {}, {'nothing found': 'NOTHING FOUND'})
+                self.assertEqual(result[0], 'Nothing Found')
+
+    def test_rca_aliases_resolve_exact_pairs(self):
+        for raw in ['FN - A.Spec', 'FN A.SPEC', 'FP (ID/OD)', 'REBOUND/REROUND',
+                    'FP - ILI>=10 (Fitting mis-classified as ML)', 'MOR - A.SPEC']:
+            pair = self.ns['rca_pair'](raw, self.authorities['rca'])
+            self.assertIn(pair, self.authorities['rca'].values())
+        with self.assertRaises(self.ns['MigrationFailure']):
+            self.ns['rca_pair']('unapproved novel error', self.authorities['rca'])
+
+    def test_rca_thresholds_do_not_collapse_during_normalization(self):
+        self.assertNotEqual(self.ns['rca_key']('FP - ILI<10'),self.ns['rca_key']('FP - ILI>=10'))
+        self.assertEqual(self.ns['rca_pair']('FP - ILI<10',self.authorities['rca'])[0],'FP - ILI<10')
+        with self.assertRaises(self.ns['MigrationFailure']):
+            self.ns['rca_pair']('FP - ILI>=10',self.authorities['rca'])
+
+    def test_com_time_and_date_serialization(self):
+        serialise = self.ns['serialise_com_value']
+        self.assertEqual(serialise(time(7, 45)), '07:45')
+        from openpyxl.utils.datetime import from_excel
+        for value in [datetime(2021, 8, 19), datetime(2023, 10, 18), datetime(2023, 12, 1)]:
+            self.assertEqual(from_excel(serialise(value)), value)
+        self.assertNotIsInstance(serialise(time(7, 45)), time)
+
+    def test_misformatted_decimal_orientation_is_recovered(self):
+        from openpyxl.utils.datetime import from_excel
+        result=self.ns['transform_value']('ili_orientation',from_excel(4.4),'ILI Cluster Orientation',{}, {})
+        self.assertEqual(result[0],'04:24')
+        with self.assertRaises(self.ns['MigrationFailure']) as error:
+            self.ns['transform_value']('period',2023,'Period',{}, {})
+        self.assertEqual(error.exception.code,'PERIOD_MONTH_REVIEW_REQUIRED')
+
+    def test_approved_quarters_map_to_start_months(self):
+        for quarter,month in [(1,1),(2,4),(3,7),(4,10)]:
+            for value in (f'2023 Q{quarter}',f'Q{quarter} 2023',f'2023-Q{quarter}'):
+                self.assertEqual(self.ns['parse_period'](value),datetime(2023,month,1))
+        base=self.stage['contracts']['452055_26B'][:1]
+        plan=self.ns['plan_contract'](base,self.authorities)
+        self.assertEqual(plan['writes'][(6,2)]['value'],datetime(2023,10,1))
+        self.assertFalse(any(r['issue_code']=='PERIOD_AUTHORITY_CONFLICT' for r in plan['reviews']))
+
+    def test_ambiguous_periods_are_flagged_and_dates_preserved(self):
+        for value in ('2023 Q1 / 2024 Q2','2023 Q5','not a date','01/02/2023',None,2023):
+            with self.assertRaises(self.ns['MigrationFailure']):self.ns['parse_period'](value)
+        self.assertEqual(self.ns['parse_period']('10-2023'),datetime(2023,10,1))
+        self.assertEqual(self.ns['parse_period']('2023-10-18'),datetime(2023,10,18))
+        self.assertEqual(self.ns['parse_period'](datetime(2023,10,18)),datetime(2023,10,18))
+
+    def test_report_dates_never_depend_on_excel_locale_or_year_cutoff(self):
+        for value in ('6/30/22','01/02/2023','not a date'):
+            with self.assertRaises(self.ns['MigrationFailure']):
+                self.ns['transform_value']('nde_report_date',value,'NDE Report Date',{}, {})
+        for value in ('6/30/2022','30/6/2022','2022-06-30','2022/06/30','30-Jun-2022'):
+            self.assertEqual(self.ns['transform_value']('nde_report_date',value,'NDE Report Date',{}, {})[0],datetime(2022,6,30))
+
+    def test_numeric_validation_preserves_sign_and_decimal(self):
+        self.assertFalse(self.ns['same_value'](-1, 1))
+        self.assertFalse(self.ns['same_value'](1.2, 12))
+        self.assertFalse(self.ns['same_value'](True, 1))
+        self.assertTrue(self.ns['same_value'](6.35, .25*25.4))
+
+    def feature_row(self, **overrides):
+        row = [None]*95
+        for c, value in {5:'Kinder Morgan',8:'MFL3',10:26,17:'Seamless',18:'Metal Loss',28:'External',
+                         30:40,31:40,35:'GC',36:20,37:20,41:'Metal Loss',51:'External',
+                         52:'MFL - HR',53:'Manual',66:1,68:1,70:'External',81:1,82:1}.items():
+            row[c-1] = value
+        for c, value in overrides.items():
+            row[int(c)-1] = value
+        return row
+
+    def test_pdf_detection_threshold_and_poi_rules(self):
+        row = self.feature_row()
+        result, evidence = self.ns['evaluate_performance'](row, False, .8)
+        self.assertEqual(result, (1,1,1))
+        self.assertEqual(evidence['d_min'], 9)
+        row[29] = 8
+        self.assertEqual(self.ns['evaluate_performance'](row, False, .8)[0], (-1,-1,-1))
+        row[29], row[34] = 40, 'PH'
+        self.assertEqual(self.ns['evaluate_performance'](row, False, .8)[0], (-1,-1,-1))
+
+    def test_missing_sizing_is_not_guessed(self):
+        row = self.feature_row()
+        row[67] = None
+        self.assertEqual(self.ns['evaluate_performance'](row, False, .8)[0], (1,1,None))
+        row[34] = None
+        self.assertIn(None, self.ns['evaluate_performance'](row, False, .8)[0])
+
+    def test_backend_certainty_is_always_80_percent(self):
+        row = self.feature_row()
+        self.assertEqual(self.ns['certainty_for_matrix']({6:row}), .8)
+        second = list(row)
+        second[4], second[51] = 'Other client', 'MFL - SHR'
+        self.assertEqual(self.ns['certainty_for_matrix']({6:second}), .8)
+        self.assertEqual(self.ns['certainty_for_matrix']({6:row,7:second}), .8)
+
+    def test_spec_type_mapping_includes_blank_backend_default(self):
+        transform = self.ns['transform_value']
+        for raw, expected in [(None, 'MFL - SHR'), ('', 'MFL - SHR'), ('MFL', 'MFL - SHR'),
+                              ('MLF', 'MFL - SHR'), ('HR', 'MFL - HR'), ('SHR', 'MFL - SHR+')]:
+            self.assertEqual(transform('spec_type', raw, 'Spec Type', self.authorities['review'],
+                                       self.authorities['taxonomy'])[0], expected)
+
+    def test_rca_uses_additive_cleansing_authority(self):
+        for raw, expected in [('NDE', 'UNK NDE'), ('FP - ILI >=10%', 'FP - ILI>=10 (UNK)'),
+                              ('FP (50<=POI<=90)', 'FP (50<=DENT POI<=90)'),
+                              ('FP - ILI<10 (UNK NDE)', 'FP - ILI<10')]:
+            self.assertEqual(self.ns['rca_pair'](raw, self.authorities['rca'], self.authorities['review'])[0], expected)
+
+    def test_other_and_false_positive_rules(self):
+        row = self.feature_row()
+        row[18] = 'Dent'
+        self.assertEqual(self.ns['evaluate_performance'](row, False, .8)[0][0], -1)
+        row[17], row[18] = 'Nothing Found', None
+        self.assertEqual(self.ns['evaluate_performance'](row, False, .8)[0], (-1,0,-1))
+
+    def test_reassessed_overrides_never_change_initial(self):
+        row = self.feature_row()
+        row[83] = 'MOR - B. SPEC'
+        self.assertEqual(self.ns['evaluate_performance'](row, False, .8)[0], (1,1,1))
+        self.assertEqual(self.ns['evaluate_performance'](row, True, .8)[0], (-1,-1,-1))
+
+    def test_incomplete_is_never_classified_as_com_failure(self):
+        self.assertEqual(self.ns['classify_exception'](RuntimeError('Incomplete POD/POI/POS output')),
+                         ('FAILED_VALIDATION','PERFORMANCE_OUTPUT_INCOMPLETE'))
+
+    def validation_fixture(self):
+        records = self.stage['contracts']['452055_26B'][:2]
+        plan = self.ns['plan_contract'](records, self.authorities)
+        matrix = {r:[None]*95 for r in (5, 6, 7)}
+        for (r,c), item in plan['writes'].items():
+            matrix[r][c-1] = item['value']
+        matrix[5][91] = matrix[5][94] = .8
+        for r in (6,7):
+            for c in (25,49):matrix[r][c-1] = 90
+            for c in (35,58):matrix[r][c-1] = 'GC'
+            for c in (63,64,80):matrix[r][c-1] = 1
+            for c in (65,67):matrix[r][c-1] = '-11.6600 / +11.6600'
+            for c in (66,68,81,82):matrix[r][c-1] = 1
+        writes, _, _ = self.ns['performance_from_matrix']({6:matrix[6],7:matrix[7]},2)
+        for item in writes:matrix[item['target_row']][item['target_col']-1] = item['value']
+        events = [dict(stage='control_end',name=name,status='RAN') for name in self.ns['CONTROL_OUTPUTS']]
+        return records,plan,matrix,events
+
+    def test_persisted_validation_catches_nonfirst_row_macro_failure(self):
+        records,plan,matrix,events = self.validation_fixture()
+        result = self.ns['validate_output'](matrix,records,plan,events,self.authorities)
+        self.assertEqual(result['failures'], [])
+        performance=[r for r in plan['audit'] if r['target_col'] in self.ns['PERFORMANCE_OUTPUT_COLS'].values()]
+        self.assertTrue(all(r['treatment']=='PDF_PERFORMANCE_RULE' and r['persistence_status']=='MATCH' for r in performance))
+        matrix[7][24] = None
+        result = self.ns['validate_output'](matrix,records,plan,events,self.authorities)
+        self.assertTrue(any(f['issue_code']=='CALCULATION_OUTPUT_INCOMPLETE' and f['target_row']==7 for f in result['failures']))
+
+    def test_findspec_outputs_are_not_required_without_valid_pof(self):
+        records,plan,matrix,events = self.validation_fixture()
+        matrix[6][34] = 'Missing Info'
+        for col in (65, 66, 67, 68):
+            matrix[6][col-1] = None
+        result = self.ns['validate_output'](matrix,records,plan,events,self.authorities)
+        self.assertFalse(any(f['issue_code']=='CALCULATION_OUTPUT_INCOMPLETE'
+                             and f['target_row']==6 and f['target_col'] in (65,66,67,68)
+                             for f in result['failures']))
+
+    def test_persisted_validation_catches_blanks_leakage_and_repetition(self):
+        records,plan,matrix,events = self.validation_fixture()
+        matrix[7][8] = '999999_99Z'
+        matrix[6][72] = None
+        matrix[7][72] = matrix[6][72]
+        result = self.ns['validate_output'](matrix,records,plan,events,self.authorities)
+        codes = {f['issue_code'] for f in result['failures']}
+        self.assertIn('CROSS_CONTRACT_VALUE', codes)
+        self.assertIn('SOURCE_TARGET_VALUE_MISMATCH', codes)
+        self.assertTrue(any(f['populated_values_lost'] for f in result['field_counts']))
+
+    def test_missing_rca_after_performance_failure_requires_review(self):
+        records,plan,matrix,events=self.validation_fixture()
+        matrix[6][67]=0
+        writes,_,_=self.ns['performance_from_matrix']({6:matrix[6],7:matrix[7]},2)
+        for item in writes:matrix[item['target_row']][item['target_col']-1]=item['value']
+        result=self.ns['validate_output'](matrix,records,plan,events,self.authorities)
+        self.assertEqual(result['failures'],[])
+        self.assertTrue(any(r['issue_code']=='MANUAL_RCA_REQUIRED' and r['target_row']==6 for r in plan['reviews']))
+
+    def test_missing_formula_cache_fails_with_source_cell(self):
+        base = self.stage['contracts']['452055_26B'][0]
+        with tempfile.TemporaryDirectory(dir=ROOT) as folder:
+            path = Path(folder)/'formula.xlsx'
+            book = Workbook();sheet = book.active;sheet.title='Excavation Correlation'
+            for col,value in enumerate(base.headers,1):sheet.cell(4,col,value)
+            for col,value in enumerate(base.values,1):
+                if value is not None:sheet.cell(5,col,value)
+            sheet.cell(5,63,'=20+1')
+            book.save(path);book.close()
+            with self.assertRaises(self.ns['MigrationFailure']) as error:
+                self.ns['extract_source'](path,self.authorities)
+            self.assertEqual(error.exception.code,'FORMULA_CACHE_MISSING')
+            self.assertIn('BK5',str(error.exception))
+
+    def test_worker_deadline_terminates_a_blocked_job(self):
+        base = self.stage['contracts']['452055_26B'][:1]
+        plan = self.ns['plan_contract'](base,self.authorities)
+        old_worker,old_timeout = self.ns['EXCEL_WORKER_SOURCE'],self.ns['JOB_TIMEOUT_SECONDS']
+        self.ns.update(EXCEL_WORKER_SOURCE='import time; time.sleep(30)',JOB_TIMEOUT_SECONDS=.3)
+        try:
+            with tempfile.TemporaryDirectory(dir=ROOT) as folder:
+                path=Path(folder)
+                with self.assertRaises(self.ns['MigrationFailure']) as error:
+                    self.ns['run_excel_job'](path/'output.xlsm',base,plan,path/'logs')
+                self.assertEqual(error.exception.code,'EXCEL_JOB_TIMEOUT')
+        finally:
+            self.ns.update(EXCEL_WORKER_SOURCE=old_worker,JOB_TIMEOUT_SECONDS=old_timeout)
+
+    def test_resume_verifies_output_hash_and_changed_inputs(self):
+        base=self.stage['contracts']['452055_26B'][0]
+        with tempfile.TemporaryDirectory(dir=ROOT) as folder:
+            root=Path(folder);source=root/'source.xlsx';source.write_bytes(b'original source')
+            output_root=root/'outputs'
+            target=output_root/'unknown'/'source'/base.contract_id
+            target.mkdir(parents=True)
+            output=target/f'{base.contract_id}_corr_mfl.xlsm';output.write_bytes(b'verified output')
+            audit=target/f'{base.contract_id}_migration_audit.xlsx';audit.write_bytes(b'verified audit')
+            calls=[]
+            def writer(*args):
+                calls.append(True)
+                raise self.ns['MigrationFailure']('EXCEL_AUTOMATION_FAILED','external writer boundary reached')
+            stage=dict(contracts={base.contract_id:[base]},scans=[],rejected=[],skipped=[],extraction_seconds=0.)
+            with patch.dict(self.ns,dict(OUTPUT_ROOT=output_root,EXECUTION_MODE='excel',RESUME_SUCCESSFUL=True,
+                                         RETRY_FAILED_ONLY=False,RUN_MIGRATION_PILOT=False,
+                                         excel_preflight=lambda:None,discover_sources=lambda:[source],
+                                         extract_source=lambda *_:stage,run_excel_job=writer)):
+                fingerprint=self.ns['fingerprint'](source)
+                cached=dict(source_workbook=str(source),contract_id=base.contract_id,status='PASSED',
+                            fingerprint=fingerprint,output_digest=self.ns['file_digest'](output),
+                            output_workbook=str(output),audit_workbook=str(audit))
+                self.ns['atomic_json'](output_root/'checkpoint.json',{str(source.resolve())+'|'+base.contract_id:cached})
+                with contextlib.redirect_stdout(io.StringIO()):results=self.ns['run_batch']()
+                self.assertTrue(results[0]['reused_checkpoint'])
+                self.assertEqual(calls,[])
+                output.write_bytes(b'changed after verification')
+                with contextlib.redirect_stdout(io.StringIO()):results=self.ns['run_batch']()
+                self.assertEqual(calls,[True])
+                self.assertEqual(results[0]['failure_code'],'EXCEL_AUTOMATION_FAILED')
+                source.write_bytes(b'changed source')
+                self.assertNotEqual(self.ns['fingerprint'](source),fingerprint)
+
+
+if __name__ == '__main__':
+    unittest.main()

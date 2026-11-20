@@ -12,6 +12,12 @@ dependencies = [
     "pandas>=3.0.6",
 ]
 
+[project.optional-dependencies]
+excel = [
+    "pywin32>=312; sys_platform == 'win32'",
+    "psutil>=7.0.0",
+]
+
 [project.scripts]
 digdb = "digdb:main"
 

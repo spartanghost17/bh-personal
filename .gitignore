@@ -8,3 +8,13 @@ wheels/
 
 # Virtual environments
 .venv
+
+# Local migration workbooks, source-specific audits, and temporary investigation.
+discovery_output/
+migration_output/
+.migration-review/
+
+# Excel lock files and root-level investigation payloads.
+~$*.xls*
+/tmp*.json
+.ipynb_checkpoints/
