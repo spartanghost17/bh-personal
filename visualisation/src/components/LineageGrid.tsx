@@ -11,6 +11,9 @@ interface LineageGridProps {
   selected?: CellRef
   linked?: CellRef
   issueCells: CellRef[]
+  reviewCells: CellRef[]
+  dependencyCells: CellRef[]
+  missingDependencyCells: CellRef[]
   columnHeaders: Record<number, string>
   highlightedRow?: number
   onCellClick: (cell: CellRef) => void
@@ -21,7 +24,7 @@ function matches(cell: CellRef | undefined, side: string, sheet: string, row: nu
   return Boolean(cell && cell.side === side && cell.sheet === sheet && cell.row === row && cell.column === column)
 }
 
-export default function LineageGrid({ title, data, loading, selected, linked, issueCells, columnHeaders, highlightedRow, onCellClick, darkMode }: LineageGridProps) {
+export default function LineageGrid({ title, data, loading, selected, linked, issueCells, reviewCells, dependencyCells, missingDependencyCells, columnHeaders, highlightedRow, onCellClick, darkMode }: LineageGridProps) {
   const [gridApi, setGridApi] = useState<GridApi>()
   const columnDefs = useMemo<ColDef[]>(() => {
     if (!data) return []
@@ -30,7 +33,10 @@ export default function LineageGrid({ title, data, loading, selected, linked, is
       const column = Number(params.colDef.context?.excelColumn)
       if (matches(selected, data.side, data.sheet, row, column)) return 'cell-selected'
       if (matches(linked, data.side, data.sheet, row, column)) return 'cell-linked'
+      if (missingDependencyCells.some((cell) => matches(cell, data.side, data.sheet, row, column))) return 'cell-missing-dependency'
       if (issueCells.some((cell) => matches(cell, data.side, data.sheet, row, column))) return 'cell-issue'
+      if (reviewCells.some((cell) => matches(cell, data.side, data.sheet, row, column))) return 'cell-review'
+      if (dependencyCells.some((cell) => matches(cell, data.side, data.sheet, row, column))) return 'cell-dependency'
       return ''
     }
     return [
@@ -47,7 +53,7 @@ export default function LineageGrid({ title, data, loading, selected, linked, is
         valueFormatter: ({ value }: ValueFormatterParams) => value == null ? '' : String(value),
       })),
     ]
-  }, [columnHeaders, data, issueCells, linked, selected])
+  }, [columnHeaders, data, dependencyCells, issueCells, linked, missingDependencyCells, reviewCells, selected])
 
   useEffect(() => {
     if (!gridApi || !data) return

@@ -55,6 +55,10 @@ function mappingSourceCell(mapping: Mapping): CellRef | undefined {
   return { side: 'source', sheet: mapping.sourceSheet, row: Number(mapping.sourceRow), column: Number(mapping.sourceColumn) }
 }
 
+function isBlank(value: unknown) {
+  return value === null || value === undefined || (typeof value === 'string' && value.trim() === '')
+}
+
 function mappingTargetCell(mapping: Mapping, targetSheet: string): CellRef | undefined {
   if (!targetSheet || !mapping.targetRow || !mapping.targetColumn) return undefined
   return { side: 'target', sheet: targetSheet, row: Number(mapping.targetRow), column: Number(mapping.targetColumn) }
@@ -442,20 +446,69 @@ export default function CompareView({ job, onBack, darkMode }: CompareViewProps)
     }
   }
 
-  const issueCells = useMemo<CellRef[]>(() => {
-    if (!detail) return []
-    return detail.issues.flatMap((issue) => {
+  const issueMarkers = useMemo(() => {
+    const missing: CellRef[] = []
+    const review: CellRef[] = []
+    if (!detail) return { missing, review }
+    for (const issue of detail.issues) {
       if (issue.target_row && issue.target_col && targetSheet) {
-        return [{ side: 'target' as const, sheet: targetSheet, row: Number(issue.target_row), column: Number(issue.target_col) }]
+        const cell = { side: 'target' as const, sheet: targetSheet, row: Number(issue.target_row), column: Number(issue.target_col) }
+        const mapping = detail.mappings.find((item) =>
+          Number(item.targetRow) === Number(issue.target_row)
+          && Number(item.targetColumn) === Number(issue.target_col),
+        )
+        const savedValue = issue.performance_evidence?.value
+          ?? mapping?.persistedValue
+          ?? mapping?.expectedValue
+          ?? issue.actual
+        if (issue.kind === 'review' && !isBlank(savedValue)) review.push(cell)
+        else missing.push(cell)
+        continue
       }
       if (issue.source_row && issue.source_sheet) {
         const mapping = detail.mappings.find((item) => Number(item.sourceRow) === Number(issue.source_row) && item.sourceSheet === issue.source_sheet && item.sourceColumn)
         const cell = mapping && mappingSourceCell(mapping)
-        return cell ? [cell] : []
+        if (cell) missing.push(cell)
       }
-      return []
-    })
+    }
+    return { missing, review }
   }, [detail, targetSheet])
+
+  const activeDependencies = useMemo(() => {
+    const provided: CellRef[] = []
+    const missing: CellRef[] = []
+    if (!detail || !activeIssue?.target_row) return { provided, missing }
+
+    const columns = activeIssue.performance_evidence
+      ? performanceRelatedColumns(activeIssue.performance_evidence)
+      : derivedRuleForIssue(activeIssue)?.columns ?? []
+    const evidenceInputs = activeIssue.performance_evidence?.inputs ?? {}
+
+    for (const column of columns) {
+      if (column === Number(activeIssue.target_col)) continue
+      const mapping = detail.mappings.find((item) =>
+        Number(item.targetRow) === Number(activeIssue.target_row)
+        && Number(item.targetColumn) === column,
+      )
+      const target = mappingTargetCell(mapping ?? {
+        targetRow: activeIssue.target_row,
+        targetColumn: column,
+      }, targetSheet)
+      const alias = numberToColumn(column)
+      const targetValue = Object.prototype.hasOwnProperty.call(evidenceInputs, alias)
+        ? evidenceInputs[alias]
+        : mapping?.persistedValue ?? mapping?.expectedValue
+      const targetBucket = isBlank(targetValue) ? missing : provided
+      if (target) targetBucket.push(target)
+
+      const source = mapping && mappingSourceCell(mapping)
+      if (source) {
+        const sourceBucket = isBlank(mapping.oldValue) ? missing : provided
+        sourceBucket.push(source)
+      }
+    }
+    return { provided, missing }
+  }, [activeIssue, detail, targetSheet])
 
   const issueGroups = useMemo(() => {
     const grouped = new Map<string, Issue[]>()
@@ -561,6 +614,17 @@ export default function CompareView({ job, onBack, darkMode }: CompareViewProps)
             />
           </Stack>
 
+          <Paper variant="outlined" className="evidence-legend">
+            <Typography variant="caption" fontWeight={800}>Cell evidence</Typography>
+            <Box className="evidence-legend-items">
+              <span><i className="legend-swatch legend-selected" />Selected</span>
+              <span><i className="legend-swatch legend-linked" />Exact counterpart</span>
+              <span><i className="legend-swatch legend-review" />Migrated value needs review</span>
+              <span><i className="legend-swatch legend-dependency" />Available rule input</span>
+              <span><i className="legend-swatch legend-missing" />Missing or invalid</span>
+            </Box>
+          </Paper>
+
           {inspectorSourceCell && inspectorTargetCell && (
             <Paper variant="outlined" className="lineage-trace">
               <Stack direction={{ xs: 'column', md: 'row' }} alignItems={{ md: 'center' }} gap={1}>
@@ -584,7 +648,10 @@ export default function CompareView({ job, onBack, darkMode }: CompareViewProps)
               loading={loadingSource}
               selected={selectedCell}
               linked={linkedCell}
-              issueCells={issueCells}
+              issueCells={issueMarkers.missing}
+              reviewCells={issueMarkers.review}
+              dependencyCells={activeDependencies.provided}
+              missingDependencyCells={activeDependencies.missing}
               columnHeaders={sourceColumnHeaders}
               highlightedRow={inspectorSourceCell?.row}
               onCellClick={handleCellClick}
@@ -596,7 +663,10 @@ export default function CompareView({ job, onBack, darkMode }: CompareViewProps)
               loading={loadingTarget}
               selected={selectedCell}
               linked={linkedCell}
-              issueCells={issueCells}
+              issueCells={issueMarkers.missing}
+              reviewCells={issueMarkers.review}
+              dependencyCells={activeDependencies.provided}
+              missingDependencyCells={activeDependencies.missing}
               columnHeaders={targetColumnHeaders}
               highlightedRow={inspectorTargetCell?.row}
               onCellClick={handleCellClick}
