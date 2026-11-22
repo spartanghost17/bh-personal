@@ -1,0 +1,810 @@
+"""Read-only API for inspecting migration results and Excel cell lineage.
+
+The server deliberately uses only Python's standard library plus openpyxl, which is
+already part of the migration environment.  It never writes to source or migrated
+workbooks.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import csv
+import io
+import json
+import mimetypes
+import os
+import re
+import threading
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from datetime import date, datetime
+from decimal import Decimal
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, unquote, urlparse
+
+from openpyxl import load_workbook
+from openpyxl import Workbook
+from openpyxl.styles import Font, PatternFill
+from openpyxl.utils import get_column_letter
+
+
+VISUALISATION_ROOT = Path(__file__).resolve().parents[1]
+PROJECT_ROOT = VISUALISATION_ROOT.parent
+DEFAULT_OUTPUT_ROOT = PROJECT_ROOT / "discovery_output" / "optimized_migration"
+OUTPUT_ROOT = Path(os.environ.get("DIGDB_OUTPUT_ROOT", DEFAULT_OUTPUT_ROOT)).resolve()
+REGISTER_PATH = OUTPUT_ROOT / "migration_master_register.xlsx"
+DIST_ROOT = VISUALISATION_ROOT / "dist"
+
+MAX_GRID_ROWS = 250
+MAX_GRID_COLUMNS = 120
+MAX_LINEAGE_ROWS = 30_000
+
+PERFORMANCE_TARGET_COLUMNS = {
+    "pod_i": 90,
+    "poi_i": 91,
+    "pos_i": 92,
+    "pod": 93,
+    "poi": 94,
+    "pos": 95,
+}
+
+REVIEW_TARGET_COLUMNS = {
+    "EXISTING_RCA_CATEGORY_FALLBACK": 83,
+    "LEGACY_PEAK_POF_RETAINED": 35,
+    "MANUAL_RCA_REQUIRED": 83,
+    "WELD_ASSOCIATION_REVIEW": 22,
+    "PERIOD_INFERRED_FROM_ILI_REPORT_DATE": 2,
+    "PERIOD_INFERRED_FROM_ILI_RECEIVE_DATE": 2,
+}
+
+PERFORMANCE_PREREQUISITES = {
+    "pod_i": [30, 35, 36, 37, 10, 52],
+    "pod": [31, 35, 36, 37, 10, 52],
+    "poi_i": [18, 19, 28, 41, 42, 51],
+    "poi": [18, 19, 28, 41, 42, 70],
+    "pos_i": [30, 54, 52, 53, 35],
+    "pos": [31, 73, 52, 53, 35],
+}
+
+EXPORT_COLUMNS = [
+    "Outcome", "Year", "Type", "Original file", "Contract", "Migration status",
+    "Finding type", "Finding code", "Migrated row", "Migrated column alias",
+    "Migrated column name", "Original sheet", "Original row", "Original column alias",
+    "Original column name", "Missing input aliases", "Missing input names",
+    "Required inputs and values", "Actual value", "Expected value", "Reason",
+]
+
+
+def json_value(value: Any) -> Any:
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, (datetime, date)):
+        return value.isoformat()
+    if isinstance(value, Decimal):
+        return float(value)
+    if isinstance(value, Path):
+        return str(value)
+    return str(value)
+
+
+def parse_json_cell(value: Any) -> Any:
+    if not isinstance(value, str):
+        return value
+    stripped = value.strip()
+    if not stripped or stripped[0] not in "[{":
+        return value
+    try:
+        return json.loads(stripped)
+    except (json.JSONDecodeError, TypeError):
+        try:
+            parsed = ast.literal_eval(stripped)
+            if isinstance(parsed, (dict, list, tuple)):
+                return parsed
+        except (ValueError, SyntaxError):
+            pass
+        return value
+
+
+def row_dicts(sheet: Any, limit: int | None = None) -> list[dict[str, Any]]:
+    rows = sheet.iter_rows(values_only=True)
+    headers = next(rows, ())
+    names = [str(value) if value is not None else f"column_{index}" for index, value in enumerate(headers, 1)]
+    result: list[dict[str, Any]] = []
+    for row_index, row in enumerate(rows, 1):
+        if limit is not None and row_index > limit:
+            break
+        item = {
+            name: parse_json_cell(json_value(value))
+            for name, value in zip(names, row)
+        }
+        if any(value not in (None, "") for value in item.values()):
+            result.append(item)
+    return result
+
+
+def safe_path(value: Any) -> Path | None:
+    if not value:
+        return None
+    try:
+        return Path(str(value)).resolve()
+    except (OSError, RuntimeError):
+        return None
+
+
+def source_identity(value: Any) -> dict[str, str | None]:
+    path = safe_path(value)
+    if path is None:
+        return {"source_year": None, "source_type": None, "source_file": None}
+    parts = list(path.parts)
+    year: str | None = None
+    source_type: str | None = None
+    for index, part in enumerate(parts):
+        if part.casefold() != "data" or index + 2 >= len(parts):
+            continue
+        candidate_year = parts[index + 1]
+        if re.fullmatch(r"20\d{2}", candidate_year):
+            year = candidate_year
+            raw_type = parts[index + 2]
+            key = re.sub(r"[^a-z]+", " ", raw_type.casefold()).strip()
+            if "non" in key.split() and "laser" in key:
+                source_type = "Non-LaserScan"
+            elif "laser" in key and "digcom" in key:
+                source_type = "LaserScan - DigCom"
+            elif "laser" in key:
+                source_type = "LaserScan"
+            else:
+                source_type = raw_type
+            break
+    return {"source_year": year, "source_type": source_type, "source_file": path.name}
+
+
+def outcome_category(status: Any) -> str:
+    value = str(status or "")
+    if value == "PASSED":
+        return "Succeeded"
+    if value == "PASSED_WITH_REVIEW":
+        return "Needs approval"
+    if value.startswith("FAILED"):
+        return "Failed"
+    if value.startswith("SKIPPED"):
+        return "Skipped"
+    return "In progress"
+
+
+def performance_related_columns(evidence: dict[str, Any]) -> list[int]:
+    field = str(evidence.get("field") or "")
+    reason = str(evidence.get("reason") or "")
+    columns = list(PERFORMANCE_PREREQUISITES.get(field, []))
+    for token in re.findall(r"\b(?:AD|AE|AI|AJ|AK|AZ|BR|CB|CC|CD|CF|H|J)\b", reason):
+        column = 0
+        for character in token:
+            column = column * 26 + ord(character) - 64
+        if column not in columns:
+            columns.append(column)
+    selected = re.search(r"result ([A-Z]{1,2}) missing", reason)
+    if selected:
+        column = 0
+        for character in selected.group(1):
+            column = column * 26 + ord(character) - 64
+        if column not in columns:
+            columns.append(column)
+    return columns
+
+
+def export_cell(value: Any) -> Any:
+    if isinstance(value, (dict, list, tuple)):
+        return json.dumps(value, ensure_ascii=False, default=json_value)
+    return json_value(value)
+
+
+def safe_filename(value: Any, fallback: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", str(value or "")).strip("._")
+    return cleaned[:120] or fallback
+
+
+def workbook_sheet_names(path: Path | None) -> list[str]:
+    if path is None or not path.is_file():
+        return []
+    workbook = load_workbook(path, read_only=True, data_only=False, keep_links=False)
+    try:
+        # Chartsheets have titles but no cells/rows. Excluding them prevents a
+        # misleading selectable worksheet that can never be shown in the grid.
+        return [sheet.title for sheet in workbook.worksheets]
+    finally:
+        workbook.close()
+
+
+@dataclass
+class RegisterCache:
+    mtime_ns: int = -1
+    jobs: list[dict[str, Any]] | None = None
+
+
+class MigrationRepository:
+    def __init__(self, register_path: Path = REGISTER_PATH) -> None:
+        self.register_path = register_path
+        self._cache = RegisterCache()
+        self._lock = threading.RLock()
+
+    def _load_jobs(self) -> list[dict[str, Any]]:
+        if not self.register_path.is_file():
+            return []
+        mtime_ns = self.register_path.stat().st_mtime_ns
+        with self._lock:
+            if self._cache.jobs is not None and self._cache.mtime_ns == mtime_ns:
+                return self._cache.jobs
+
+            workbook = load_workbook(self.register_path, read_only=True, data_only=True)
+            try:
+                sheet = workbook["Contract Register"]
+                jobs = row_dicts(sheet)
+            finally:
+                workbook.close()
+
+            for index, job in enumerate(jobs):
+                job["job_id"] = str(index)
+                job.update(source_identity(job.get("source_workbook")))
+                job["source_exists"] = bool((path := safe_path(job.get("source_workbook"))) and path.is_file())
+                job["output_exists"] = bool((path := safe_path(job.get("output_workbook"))) and path.is_file())
+                job["audit_exists"] = bool((path := safe_path(job.get("audit_workbook"))) and path.is_file())
+
+            self._cache = RegisterCache(mtime_ns=mtime_ns, jobs=jobs)
+            return jobs
+
+    def health(self) -> dict[str, Any]:
+        jobs = self._load_jobs()
+        return {
+            "ok": self.register_path.is_file(),
+            "outputRoot": str(self.register_path.parent),
+            "register": str(self.register_path),
+            "jobs": len(jobs),
+        }
+
+    def summary(self) -> dict[str, Any]:
+        jobs = self._load_jobs()
+        status_counts = Counter(str(job.get("status") or "UNKNOWN") for job in jobs)
+        failure_counts = Counter(str(job.get("failure_code") or "None") for job in jobs)
+        year_counts: Counter[str] = Counter()
+        for job in jobs:
+            source = str(job.get("source_workbook") or "")
+            match = re.search(r"[\\/]data[\\/](20\d{2})[\\/]", source, flags=re.IGNORECASE)
+            year_counts[match.group(1) if match else "Other"] += 1
+
+        total_source_rows = sum(int(job.get("source_rows") or 0) for job in jobs)
+        total_output_rows = sum(int(job.get("output_rows") or 0) for job in jobs)
+        skipped = sum(1 for job in jobs if str(job.get("status") or "").startswith("SKIPPED_"))
+        completed = sum(
+            1
+            for job in jobs
+            if job.get("status") and job.get("status") not in {"QUEUED", "RUNNING", "PLANNED"}
+        )
+        technical_failures = sum(
+            1
+            for job in jobs
+            if job.get("status") in {"FAILED_TECHNICAL", "FAILED_EXECUTION"}
+            or job.get("failure_stage") in {"EXTRACTION", "EXCEL", "AUDIT"}
+        )
+        return {
+            "generatedAt": datetime.now().astimezone().isoformat(),
+            "registerPath": str(self.register_path),
+            "totalJobs": len(jobs),
+            "migrationJobs": len(jobs) - skipped,
+            "skippedJobs": skipped,
+            "completedJobs": completed,
+            "technicalFailures": technical_failures,
+            "sourceRows": total_source_rows,
+            "outputRows": total_output_rows,
+            "statusCounts": dict(status_counts),
+            "failureCounts": dict(failure_counts),
+            "yearCounts": dict(sorted(year_counts.items())),
+        }
+
+    def jobs(self) -> list[dict[str, Any]]:
+        return self._load_jobs()
+
+    def job(self, job_id: str) -> dict[str, Any]:
+        jobs = self._load_jobs()
+        try:
+            index = int(job_id)
+            return jobs[index]
+        except (ValueError, IndexError):
+            raise KeyError(f"Unknown job: {job_id}") from None
+
+    def job_detail(self, job_id: str) -> dict[str, Any]:
+        job = dict(self.job(job_id))
+        source_path = safe_path(job.get("source_workbook"))
+        output_path = safe_path(job.get("output_workbook"))
+        audit_path = safe_path(job.get("audit_workbook"))
+        detail: dict[str, Any] = {
+            "job": job,
+            "sourceSheets": workbook_sheet_names(source_path),
+            "targetSheets": workbook_sheet_names(output_path),
+            "mappings": [],
+            "rowLineage": [],
+            "issues": [],
+            "columnMapping": [],
+            "performanceEvidence": [],
+        }
+        if audit_path is None or not audit_path.is_file():
+            return detail
+
+        workbook = load_workbook(audit_path, read_only=True, data_only=True)
+        try:
+            if "Field Comparison" in workbook.sheetnames:
+                mappings = row_dicts(workbook["Field Comparison"], MAX_LINEAGE_ROWS)
+                detail["mappings"] = [
+                    {
+                        "sourceSheet": row.get("source_sheet"),
+                        "sourceRow": row.get("source_excel_row"),
+                        "sourceColumn": row.get("source_column"),
+                        "sourceHeader": row.get("source_header"),
+                        "targetRow": row.get("target_row"),
+                        "targetColumn": row.get("target_col"),
+                        "targetHeader": row.get("target_header"),
+                        "category": row.get("category"),
+                        "oldValue": row.get("old_value"),
+                        "expectedValue": row.get("expected_value"),
+                        "persistedValue": row.get("persisted_value"),
+                        "status": row.get("persistence_status"),
+                        "treatment": row.get("treatment"),
+                        "reason": row.get("reason"),
+                        "sourceInputs": row.get("source_inputs"),
+                    }
+                    for row in mappings
+                ]
+            if "Row Lineage" in workbook.sheetnames:
+                detail["rowLineage"] = row_dicts(workbook["Row Lineage"])
+            if "Column Mapping" in workbook.sheetnames:
+                detail["columnMapping"] = row_dicts(workbook["Column Mapping"])
+
+            if "Performance Evidence" in workbook.sheetnames:
+                performance = row_dicts(workbook["Performance Evidence"])
+                for row in performance:
+                    row["target_col"] = PERFORMANCE_TARGET_COLUMNS.get(str(row.get("field") or ""))
+                detail["performanceEvidence"] = performance
+
+            lineage_by_source = {
+                (str(row.get("source_sheet") or ""), int(row.get("source_row") or 0)): int(row.get("target_row") or 0)
+                for row in detail["rowLineage"]
+                if row.get("source_row") and row.get("target_row")
+            }
+            target_headers = {
+                (int(row.get("targetRow") or 0), int(row.get("targetColumn") or 0)): row.get("targetHeader")
+                for row in detail["mappings"]
+                if row.get("targetRow") and row.get("targetColumn")
+            }
+            mappings_by_cell = {
+                (int(row.get("targetRow") or 0), int(row.get("targetColumn") or 0)): row
+                for row in detail["mappings"]
+                if row.get("targetRow") and row.get("targetColumn")
+            }
+            performance_by_cell = {
+                (int(row.get("target_excel_row") or 0), int(row.get("target_col") or 0)): row
+                for row in detail["performanceEvidence"]
+                if row.get("target_excel_row") and row.get("target_col")
+            }
+
+            issues: list[dict[str, Any]] = []
+            if "Validation Failures" in workbook.sheetnames:
+                for row in row_dicts(workbook["Validation Failures"]):
+                    target_row = int(row.get("target_row") or 0)
+                    target_col = int(row.get("target_col") or 0)
+                    evidence = performance_by_cell.get((target_row, target_col))
+                    if evidence:
+                        row["performance_evidence"] = evidence
+                        row["reason"] = evidence.get("reason") or row.get("reason")
+                    row["target_header"] = target_headers.get((target_row, target_col))
+                    issues.append({"kind": "validation", **row})
+            if "Review Items" in workbook.sheetnames:
+                for row in row_dicts(workbook["Review Items"]):
+                    code = str(row.get("issue_code") or "")
+                    if not row.get("target_row") and row.get("source_row"):
+                        row["target_row"] = lineage_by_source.get(
+                            (str(row.get("source_sheet") or ""), int(row.get("source_row") or 0))
+                        )
+                    if not row.get("target_col"):
+                        row["target_col"] = REVIEW_TARGET_COLUMNS.get(code)
+                    target_row = int(row.get("target_row") or 0)
+                    target_col = int(row.get("target_col") or 0)
+                    if code in {"MANUAL_RCA_REQUIRED", "EXISTING_RCA_CATEGORY_FALLBACK", "RCA_MAPPING_REVIEW_REQUIRED", "RCA_PAIR_MISMATCH"}:
+                        dependency = mappings_by_cell.get((target_row, 84))
+                        if dependency and not row.get("source_column"):
+                            row["source_sheet"] = dependency.get("sourceSheet")
+                            row["source_row"] = dependency.get("sourceRow")
+                            row["source_column"] = dependency.get("sourceColumn")
+                        if dependency and row.get("source_value") in (None, ""):
+                            row["source_value"] = dependency.get("oldValue")
+                        if not row.get("required_inputs"):
+                            row["required_inputs"] = {
+                                get_column_letter(column): mappings_by_cell.get((target_row, column), {}).get("persistedValue")
+                                for column in (84, 83, 90, 91, 92)
+                            }
+                    row["target_header"] = target_headers.get((target_row, target_col))
+                    issues.append({"kind": "review", **row})
+            detail["issues"] = issues
+        finally:
+            workbook.close()
+        return detail
+
+    def export_rows_for_job(self, job: dict[str, Any]) -> list[dict[str, Any]]:
+        audit_path = safe_path(job.get("audit_workbook"))
+        if audit_path is None or not audit_path.is_file():
+            return []
+
+        workbook = load_workbook(audit_path, read_only=True, data_only=True)
+        try:
+            column_mapping = row_dicts(workbook["Column Mapping"]) if "Column Mapping" in workbook.sheetnames else []
+            columns = {
+                int(row.get("target_col") or 0): row
+                for row in column_mapping
+                if row.get("target_col")
+            }
+            lineage_rows = row_dicts(workbook["Row Lineage"]) if "Row Lineage" in workbook.sheetnames else []
+            lineage = {
+                (str(row.get("source_sheet") or ""), int(row.get("source_row") or 0)): int(row.get("target_row") or 0)
+                for row in lineage_rows
+                if row.get("source_row") and row.get("target_row")
+            }
+            performance_rows = row_dicts(workbook["Performance Evidence"]) if "Performance Evidence" in workbook.sheetnames else []
+            performance_by_cell: dict[tuple[int, int], dict[str, Any]] = {}
+            for evidence in performance_rows:
+                target_column = PERFORMANCE_TARGET_COLUMNS.get(str(evidence.get("field") or ""))
+                target_row = int(evidence.get("target_excel_row") or 0)
+                if target_row and target_column:
+                    evidence["target_col"] = target_column
+                    performance_by_cell[(target_row, target_column)] = evidence
+
+            def column_name(column: int) -> str:
+                return str(columns.get(column, {}).get("target_name") or f"Column {get_column_letter(column)}")
+
+            def source_name(column: int) -> str | None:
+                value = columns.get(column, {}).get("source_name")
+                return str(value) if value not in (None, "") else None
+
+            def base_row(kind: str, code: Any, target_row: int, target_col: int) -> dict[str, Any]:
+                return {
+                    "Outcome": outcome_category(job.get("status")),
+                    "Year": job.get("source_year"),
+                    "Type": job.get("source_type"),
+                    "Original file": job.get("source_file"),
+                    "Contract": job.get("contract_id"),
+                    "Migration status": job.get("status"),
+                    "Finding type": kind,
+                    "Finding code": str(code or "REVIEW_REQUIRED"),
+                    "Migrated row": target_row or None,
+                    "Migrated column alias": get_column_letter(target_col) if target_col else None,
+                    "Migrated column name": column_name(target_col) if target_col else None,
+                    "Original sheet": None,
+                    "Original row": None,
+                    "Original column alias": None,
+                    "Original column name": source_name(target_col) if target_col else None,
+                    "Missing input aliases": None,
+                    "Missing input names": None,
+                    "Required inputs and values": None,
+                    "Actual value": None,
+                    "Expected value": None,
+                    "Reason": None,
+                }
+
+            results: list[dict[str, Any]] = []
+            if "Validation Failures" in workbook.sheetnames:
+                for issue in row_dicts(workbook["Validation Failures"]):
+                    target_row = int(issue.get("target_row") or 0)
+                    target_col = int(issue.get("target_col") or 0)
+                    evidence = performance_by_cell.get((target_row, target_col))
+                    row = base_row("Validation", issue.get("issue_code") or issue.get("failure_code"), target_row, target_col)
+                    row["Actual value"] = export_cell(issue.get("actual"))
+                    row["Expected value"] = export_cell(issue.get("expected"))
+                    row["Reason"] = str((evidence or {}).get("reason") or issue.get("reason") or "")
+                    if evidence:
+                        inputs = evidence.get("inputs") if isinstance(evidence.get("inputs"), dict) else {}
+                        related = performance_related_columns(evidence)
+                        missing = [
+                            column for column in related
+                            if inputs.get(get_column_letter(column)) in (None, "")
+                        ]
+                        row["Missing input aliases"] = ", ".join(get_column_letter(column) for column in missing) or None
+                        row["Missing input names"] = "; ".join(column_name(column) for column in missing) or None
+                        row["Required inputs and values"] = "; ".join(
+                            f"{get_column_letter(column)} — {column_name(column)} = {export_cell(inputs.get(get_column_letter(column))) if inputs.get(get_column_letter(column)) not in (None, '') else 'blank'}"
+                            for column in related
+                        )
+                    results.append(row)
+
+            if "Review Items" in workbook.sheetnames:
+                for issue in row_dicts(workbook["Review Items"]):
+                    code = str(issue.get("issue_code") or "REVIEW_REQUIRED")
+                    source_sheet = str(issue.get("source_sheet") or "")
+                    source_row = int(issue.get("source_row") or 0)
+                    source_col = int(issue.get("source_column") or 0)
+                    target_row = int(issue.get("target_row") or 0)
+                    if not target_row and source_row:
+                        target_row = lineage.get((source_sheet, source_row), 0)
+                    target_col = int(issue.get("target_col") or REVIEW_TARGET_COLUMNS.get(code) or 0)
+                    row = base_row("Review", code, target_row, target_col)
+                    row["Original sheet"] = source_sheet or None
+                    row["Original row"] = source_row or None
+                    row["Original column alias"] = get_column_letter(source_col) if source_col else None
+                    row["Original column name"] = source_name(target_col)
+                    row["Actual value"] = export_cell(issue.get("source_value"))
+                    row["Reason"] = str(issue.get("reason") or "")
+                    required_inputs = issue.get("required_inputs")
+                    if isinstance(required_inputs, dict):
+                        row["Required inputs and values"] = "; ".join(
+                            f"{name} = {export_cell(value) if value not in (None, '') else 'blank'}"
+                            for name, value in required_inputs.items()
+                        )
+                    if code == "MANUAL_RCA_REQUIRED":
+                        row["Missing input aliases"] = f"{get_column_letter(83)}, {get_column_letter(84)}"
+                        row["Missing input names"] = "Main RCA Category; Main RCA Error"
+                    results.append(row)
+            return results
+        finally:
+            workbook.close()
+
+    def job_findings_csv(self, job_id: str) -> tuple[str, bytes]:
+        job = dict(self.job(job_id))
+        rows = self.export_rows_for_job(job)
+        output = io.StringIO(newline="")
+        writer = csv.DictWriter(output, fieldnames=EXPORT_COLUMNS, extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(rows)
+        contract = safe_filename(job.get("contract_id") or job.get("source_file"), f"job_{job_id}")
+        return f"{contract}_migration_findings.csv", ("\ufeff" + output.getvalue()).encode("utf-8")
+
+    def bulk_findings_xlsx(self) -> tuple[str, bytes]:
+        jobs = [dict(job) for job in self.jobs()]
+        audit_jobs = [job for job in jobs if job.get("audit_exists")]
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            findings_by_job = list(executor.map(self.export_rows_for_job, audit_jobs))
+        findings = [row for rows in findings_by_job for row in rows]
+
+        workbook = Workbook()
+        summary = workbook.active
+        summary.title = "File Summary"
+        summary_headers = [
+            "Outcome", "Year", "Type", "Original file", "Contract", "Migration status",
+            "Source rows", "Migrated rows", "Review items", "Primary failure",
+        ]
+        summary.append(summary_headers)
+        for job in jobs:
+            summary.append([
+                outcome_category(job.get("status")), job.get("source_year"), job.get("source_type"),
+                job.get("source_file"), job.get("contract_id"), job.get("status"),
+                job.get("source_rows"), job.get("output_rows"), job.get("review_count"), job.get("failure_code"),
+            ])
+
+        findings_sheet = workbook.create_sheet("Findings")
+        findings_sheet.append(EXPORT_COLUMNS)
+        for row in findings:
+            findings_sheet.append([export_cell(row.get(column)) for column in EXPORT_COLUMNS])
+
+        fills = {
+            "Succeeded": PatternFill("solid", fgColor="C6EFCE"),
+            "Needs approval": PatternFill("solid", fgColor="FFEB9C"),
+            "Failed": PatternFill("solid", fgColor="FFC7CE"),
+            "Skipped": PatternFill("solid", fgColor="D9EAF7"),
+        }
+        for sheet in (summary, findings_sheet):
+            sheet.freeze_panes = "A2"
+            sheet.auto_filter.ref = sheet.dimensions
+            for cell in sheet[1]:
+                cell.font = Font(bold=True, color="FFFFFF")
+                cell.fill = PatternFill("solid", fgColor="1F4E78")
+            for row_number in range(2, sheet.max_row + 1):
+                outcome = sheet.cell(row_number, 1).value
+                if outcome in fills:
+                    sheet.cell(row_number, 1).fill = fills[outcome]
+            for column_number, header in enumerate(sheet[1], 1):
+                sample_values = [str(sheet.cell(row_number, column_number).value or "") for row_number in range(1, min(sheet.max_row, 200) + 1)]
+                sheet.column_dimensions[get_column_letter(column_number)].width = min(60, max(11, max(map(len, sample_values), default=len(str(header.value))) + 2))
+
+        output = io.BytesIO()
+        workbook.save(output)
+        return "DIGDB_migration_handoff.xlsx", output.getvalue()
+
+    def grid(
+        self,
+        job_id: str,
+        side: str,
+        sheet_name: str,
+        row_start: int,
+        row_end: int,
+        column_start: int,
+        column_end: int,
+    ) -> dict[str, Any]:
+        job = self.job(job_id)
+        key = "source_workbook" if side == "source" else "output_workbook"
+        path = safe_path(job.get(key))
+        if path is None or not path.is_file():
+            raise FileNotFoundError(f"{side.title()} workbook is unavailable")
+
+        row_start = max(1, row_start)
+        row_end = min(max(row_start, row_end), row_start + MAX_GRID_ROWS - 1)
+        column_start = max(1, column_start)
+        column_end = min(max(column_start, column_end), column_start + MAX_GRID_COLUMNS - 1)
+
+        workbook = load_workbook(path, read_only=True, data_only=False, keep_links=False)
+        try:
+            worksheet_names = {sheet.title for sheet in workbook.worksheets}
+            if sheet_name not in worksheet_names:
+                raise KeyError(f"Worksheet not found: {sheet_name}")
+            sheet = workbook[sheet_name]
+            columns = [
+                {"field": get_column_letter(column), "excelColumn": column}
+                for column in range(column_start, column_end + 1)
+            ]
+            rows: list[dict[str, Any]] = []
+            for excel_row, values in enumerate(
+                sheet.iter_rows(
+                    min_row=row_start,
+                    max_row=row_end,
+                    min_col=column_start,
+                    max_col=column_end,
+                    values_only=True,
+                ),
+                row_start,
+            ):
+                item: dict[str, Any] = {"__row": excel_row}
+                for offset, value in enumerate(values, column_start):
+                    item[get_column_letter(offset)] = json_value(value)
+                rows.append(item)
+            return {
+                "path": str(path),
+                "sheet": sheet_name,
+                "side": side,
+                "rowStart": row_start,
+                "rowEnd": row_end,
+                "columnStart": column_start,
+                "columnEnd": column_end,
+                "maxRow": sheet.max_row,
+                "maxColumn": sheet.max_column,
+                "columns": columns,
+                "rows": rows,
+            }
+        finally:
+            workbook.close()
+
+
+REPOSITORY = MigrationRepository()
+
+
+class RequestHandler(BaseHTTPRequestHandler):
+    server_version = "MigrationReview/1.0"
+
+    def log_message(self, format_string: str, *args: Any) -> None:
+        print(f"[{self.log_date_time_string()}] {format_string % args}")
+
+    def send_json(self, payload: Any, status: int = HTTPStatus.OK) -> None:
+        body = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def send_error_json(self, status: int, message: str) -> None:
+        self.send_json({"error": message}, status)
+
+    def send_download(self, filename: str, body: bytes, content_type: str) -> None:
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
+        parsed = urlparse(self.path)
+        try:
+            if parsed.path == "/api/health":
+                self.send_json(REPOSITORY.health())
+                return
+            if parsed.path == "/api/summary":
+                self.send_json(REPOSITORY.summary())
+                return
+            if parsed.path == "/api/jobs":
+                self.send_json(REPOSITORY.jobs())
+                return
+            if parsed.path == "/api/exports/migration-findings.xlsx":
+                filename, body = REPOSITORY.bulk_findings_xlsx()
+                self.send_download(
+                    filename,
+                    body,
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                )
+                return
+
+            csv_match = re.fullmatch(r"/api/jobs/([^/]+)/findings\.csv", parsed.path)
+            if csv_match:
+                filename, body = REPOSITORY.job_findings_csv(unquote(csv_match.group(1)))
+                self.send_download(filename, body, "text/csv; charset=utf-8")
+                return
+
+            detail_match = re.fullmatch(r"/api/jobs/([^/]+)", parsed.path)
+            if detail_match:
+                self.send_json(REPOSITORY.job_detail(unquote(detail_match.group(1))))
+                return
+
+            grid_match = re.fullmatch(r"/api/jobs/([^/]+)/grid", parsed.path)
+            if grid_match:
+                query = parse_qs(parsed.query)
+                side = query.get("side", ["source"])[0]
+                if side not in {"source", "target"}:
+                    raise ValueError("side must be source or target")
+                sheet = query.get("sheet", [""])[0]
+                if not sheet:
+                    raise ValueError("sheet is required")
+                payload = REPOSITORY.grid(
+                    unquote(grid_match.group(1)),
+                    side,
+                    sheet,
+                    int(query.get("rowStart", ["1"])[0]),
+                    int(query.get("rowEnd", ["100"])[0]),
+                    int(query.get("columnStart", ["1"])[0]),
+                    int(query.get("columnEnd", ["60"])[0]),
+                )
+                self.send_json(payload)
+                return
+
+            if parsed.path.startswith("/api/"):
+                self.send_error_json(HTTPStatus.NOT_FOUND, "API endpoint not found")
+                return
+            self.serve_static(parsed.path)
+        except KeyError as error:
+            self.send_error_json(HTTPStatus.NOT_FOUND, str(error))
+        except FileNotFoundError as error:
+            self.send_error_json(HTTPStatus.NOT_FOUND, str(error))
+        except (ValueError, TypeError) as error:
+            self.send_error_json(HTTPStatus.BAD_REQUEST, str(error))
+        except Exception as error:  # keep the local review app inspectable
+            self.send_error_json(HTTPStatus.INTERNAL_SERVER_ERROR, f"{type(error).__name__}: {error}")
+
+    def serve_static(self, request_path: str) -> None:
+        if not DIST_ROOT.is_dir():
+            self.send_error_json(
+                HTTPStatus.NOT_FOUND,
+                "Frontend is not built. Run `npm install` and `npm run dev` in visualisation/.",
+            )
+            return
+        relative = unquote(request_path).lstrip("/") or "index.html"
+        candidate = (DIST_ROOT / relative).resolve()
+        if DIST_ROOT not in candidate.parents and candidate != DIST_ROOT:
+            self.send_error_json(HTTPStatus.FORBIDDEN, "Invalid path")
+            return
+        if not candidate.is_file():
+            candidate = DIST_ROOT / "index.html"
+        body = candidate.read_bytes()
+        mime_type, _ = mimetypes.guess_type(candidate.name)
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", mime_type or "application/octet-stream")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Serve the migration review API and built frontend")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8765)
+    args = parser.parse_args()
+    server = ThreadingHTTPServer((args.host, args.port), RequestHandler)
+    print(f"Migration Review API: http://{args.host}:{args.port}")
+    print(f"Register: {REGISTER_PATH}")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()

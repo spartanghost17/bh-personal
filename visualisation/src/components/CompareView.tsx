@@ -1,0 +1,903 @@
+import { useCallback, useEffect, useMemo, useState } from 'react'
+import {
+  Alert,
+  Box,
+  Button,
+  Card,
+  CardContent,
+  Chip,
+  Divider,
+  FormControl,
+  InputLabel,
+  MenuItem,
+  Paper,
+  Select,
+  Skeleton,
+  Stack,
+  TextField,
+  Tooltip,
+  Typography,
+} from '@mui/material'
+import ArrowBackIcon from '@mui/icons-material/ArrowBack'
+import ArrowForwardIcon from '@mui/icons-material/ArrowForward'
+import CenterFocusStrongIcon from '@mui/icons-material/CenterFocusStrong'
+import ErrorOutlineIcon from '@mui/icons-material/ErrorOutline'
+import { api } from '../api'
+import type { CellRef, GridData, Issue, Job, JobDetail, Mapping, PerformanceEvidence } from '../types'
+import LineageGrid from './LineageGrid'
+
+interface WindowState {
+  rowStart: number
+  columnStart: number
+}
+
+const DEFAULT_WINDOW: WindowState = { rowStart: 1, columnStart: 1 }
+
+function numberToColumn(value: number) {
+  let number = value
+  let output = ''
+  while (number > 0) {
+    number -= 1
+    output = String.fromCharCode(65 + (number % 26)) + output
+    number = Math.floor(number / 26)
+  }
+  return output || '?'
+}
+
+function displayValue(value: unknown) {
+  if (value === null || value === undefined || value === '') return '∅ blank'
+  if (typeof value === 'object') return JSON.stringify(value)
+  return String(value)
+}
+
+function mappingSourceCell(mapping: Mapping): CellRef | undefined {
+  if (!mapping.sourceSheet || !mapping.sourceRow || !mapping.sourceColumn) return undefined
+  return { side: 'source', sheet: mapping.sourceSheet, row: Number(mapping.sourceRow), column: Number(mapping.sourceColumn) }
+}
+
+function mappingTargetCell(mapping: Mapping, targetSheet: string): CellRef | undefined {
+  if (!targetSheet || !mapping.targetRow || !mapping.targetColumn) return undefined
+  return { side: 'target', sheet: targetSheet, row: Number(mapping.targetRow), column: Number(mapping.targetColumn) }
+}
+
+function cellMatch(cell: CellRef, row?: number, column?: number, sheet?: string) {
+  return Number(row) === cell.row && Number(column) === cell.column && (!sheet || sheet === cell.sheet)
+}
+
+function cellLabel(cell: CellRef, includeSheet = false) {
+  const address = `${numberToColumn(cell.column)} · row ${cell.row}`
+  return includeSheet ? `${cell.sheet} · ${address}` : address
+}
+
+const PERFORMANCE_LABELS: Record<string, string> = {
+  pod_i: 'Initial POD (detection)',
+  poi_i: 'Initial POI (identification)',
+  pos_i: 'Initial POS (sizing)',
+  pod: 'Reassessed POD (detection)',
+  poi: 'Reassessed POI (identification)',
+  pos: 'Reassessed POS (sizing)',
+}
+
+const PERFORMANCE_HELP: Record<string, string> = {
+  pod_i: 'Was the feature detectable using the initial NDE depth and applicable specification threshold?',
+  pod: 'Was the feature detectable using the reassessed NDE depth and applicable specification threshold?',
+  poi_i: 'Do the initial NDE and ILI feature classification and ID/OD location agree?',
+  poi: 'Do the NDE and reassessed ILI feature classification and ID/OD location agree?',
+  pos_i: 'Is the initial depth within the selected 80% sizing tolerance?',
+  pos: 'Is the reassessed depth within the selected 80% sizing tolerance?',
+}
+
+const PERFORMANCE_RULES: Record<string, string> = {
+  pod_i: 'Initial POD needs the initial NDE peak depth, NDE POF category, NDE peak length and width, pipeline diameter, and specification type. Those inputs select the applicable detection threshold.',
+  pod: 'Reassessed POD uses the reassessed NDE peak depth together with the NDE POF category, peak dimensions, pipeline diameter, and specification type to select the applicable detection threshold.',
+  poi_i: 'Initial POI compares the NDE feature type, association and ID/OD location with the initial ILI feature type, association and ID/OD location.',
+  poi: 'Reassessed POI compares the NDE feature type, association and ID/OD location with the reassessed ILI feature type, association and ID/OD location.',
+  pos_i: 'Initial POS compares initial NDE depth with initial ILI depth using the selected specification type and manual/auto sizing mode. The accepted sizing certainty is 80%.',
+  pos: 'Reassessed POS compares reassessed NDE depth with final ILI depth using the selected specification type and manual/auto sizing mode. The accepted sizing certainty is 80%.',
+}
+
+const REVIEW_RELATED_COLUMNS: Record<string, number[]> = {
+  // The category is a new derived field; the old workbook only contains the
+  // RCA error that the reviewer must use to choose that category.
+  MANUAL_RCA_REQUIRED: [84],
+  EXISTING_RCA_CATEGORY_FALLBACK: [84],
+  RCA_MAPPING_REVIEW_REQUIRED: [84],
+  RCA_PAIR_MISMATCH: [84],
+}
+
+const CALCULATION_RELATED_COLUMNS: Record<number, number[]> = {
+  25: [24], // NDE orientation degrees <- NDE clock orientation
+  49: [48], // ILI orientation degrees <- ILI clock orientation
+  58: [54, 55, 56, 50], // ILI POF <- depth, dimensions and wall thickness
+}
+
+interface DerivedRule {
+  title: string
+  rule: string
+  columns: number[]
+}
+
+function derivedRuleForIssue(issue: Issue): DerivedRule | undefined {
+  if (issue.issue_code === 'MANUAL_RCA_REQUIRED') {
+    return {
+      title: 'RCA requirement',
+      rule: 'If any initial POD, POI or POS result is 0, Main RCA Error and Main RCA Category must contain one exact approved pair. The category is derived from the approved error/category authority; it is never guessed from a similar description.',
+      columns: [84, 83, 90, 91, 92],
+    }
+  }
+  if (issue.issue_code === 'EXISTING_RCA_CATEGORY_FALLBACK') {
+    return {
+      title: 'RCA category fallback',
+      rule: 'The legacy Main RCA Error is retained. Its category comes from the explicitly approved fallback list because the supplied template authority has a blank category for this exact error.',
+      columns: [84, 83],
+    }
+  }
+  if (issue.issue_code === 'RCA_MAPPING_REVIEW_REQUIRED' || issue.issue_code === 'RCA_PAIR_MISMATCH') {
+    return {
+      title: 'RCA pair validation',
+      rule: 'Main RCA Error and Main RCA Category must match one exact approved pair from the authoritative template and cleansing list. Unknown, partial or conflicting pairs remain blank for review.',
+      columns: [84, 83],
+    }
+  }
+  if (issue.issue_code === 'CALCULATION_OUTPUT_INCOMPLETE') {
+    const targetColumn = Number(issue.target_col)
+    const labels: Record<number, string> = {
+      25: 'NDE orientation degrees require a valid NDE clock orientation.',
+      49: 'ILI orientation degrees require a valid ILI clock orientation.',
+      58: 'ILI Peak POF requires ILI peak depth, ILI dimensions and nominal wall thickness.',
+    }
+    return {
+      title: 'Calculated output requirement',
+      rule: labels[targetColumn] ?? 'This calculated output is blank because one or more required calculation inputs or workbook controls did not produce a valid value.',
+      columns: [targetColumn, ...(CALCULATION_RELATED_COLUMNS[targetColumn] ?? [])],
+    }
+  }
+  if (issue.issue_code === 'REASSESSED_ILI_DIMENSION_MISSING') {
+    const targetColumn = Number(issue.target_col)
+    return {
+      title: 'Reassessed ILI dimension requirement',
+      rule: 'The reassessed target must come from the reassessed ILI section. An NDE dimension is a different measurement and cannot be substituted when the ILI value is blank.',
+      columns: [targetColumn, targetColumn === 74 ? 36 : 37],
+    }
+  }
+  if (issue.issue_code === 'LEGACY_PEAK_POF_RETAINED') {
+    return {
+      title: 'Peak POF fallback requirement',
+      rule: 'The legacy NDE Peak POF is retained only when it is an approved category and the new calculation cannot run because wall thickness or peak dimensions are missing. A calculated result takes priority.',
+      columns: [35, 26, 36, 37],
+    }
+  }
+  if (issue.issue_code === 'PERIOD_INFERRED_FROM_ILI_RECEIVE_DATE') {
+    return {
+      title: 'Period fallback requirement',
+      rule: 'A year-only or blank Period has no month. The current notebook rule uses the month and year from ILI Receive Date and flags the result for review.',
+      columns: [2, 11],
+    }
+  }
+  if (issue.issue_code === 'PERIOD_INFERRED_FROM_ILI_REPORT_DATE') {
+    return {
+      title: 'Previous Period fallback',
+      rule: 'This saved output was generated by the previous rule using ILI Report Received Date. Notebook 5.91 now uses ILI Receive Date; regenerate this migration output to apply the corrected fallback.',
+      columns: [2, 12],
+    }
+  }
+  return undefined
+}
+
+function columnToNumber(value: string) {
+  return [...value.toUpperCase()].reduce((total, character) => total * 26 + character.charCodeAt(0) - 64, 0)
+}
+
+function performanceRelatedColumns(evidence?: PerformanceEvidence) {
+  if (!evidence?.field) return []
+  const reason = evidence.reason ?? ''
+  const prerequisiteColumns: Record<string, number[]> = {
+    pod_i: [30, 35, 36, 37, 10, 52],
+    pod: [31, 35, 36, 37, 10, 52],
+    poi_i: [18, 19, 28, 41, 42, 51],
+    poi: [18, 19, 28, 41, 42, 70],
+    pos_i: [30, 54, 52, 53, 35],
+    pos: [31, 73, 52, 53, 35],
+  }
+  const columns = new Set<number>(prerequisiteColumns[evidence.field] ?? [])
+  if (reason.includes('ID/OD identification input missing')) {
+    columns.add(28)
+    columns.add(evidence.field.endsWith('_i') ? 51 : 70)
+  }
+  for (const token of reason.match(/\b(?:AD|AE|AI|AJ|AK|AZ|BR|CB|CC|CD|CF|H|J)\b/g) ?? []) {
+    columns.add(columnToNumber(token))
+  }
+  const selected = reason.match(/result ([A-Z]{1,2}) missing/)
+  if (selected) columns.add(columnToNumber(selected[1]))
+  return [...columns]
+}
+
+function issueButtonLabel(issue: Issue) {
+  const evidence = issue.performance_evidence
+  if (evidence?.field) return `${PERFORMANCE_LABELS[evidence.field] ?? evidence.field.toUpperCase()} · row ${issue.target_row}`
+  if (issue.target_row) {
+    const field = issue.target_header || (issue.target_col ? numberToColumn(Number(issue.target_col)) : 'row')
+    return `${field} · row ${issue.target_row}`
+  }
+  return `Source row ${issue.source_row ?? '?'}`
+}
+
+interface CompareViewProps {
+  job: Job
+  onBack: () => void
+  darkMode: boolean
+}
+
+export default function CompareView({ job, onBack, darkMode }: CompareViewProps) {
+  const [detail, setDetail] = useState<JobDetail>()
+  const [error, setError] = useState('')
+  const [sourceSheet, setSourceSheet] = useState('')
+  const [targetSheet, setTargetSheet] = useState('')
+  const [sourceWindow, setSourceWindow] = useState<WindowState>(DEFAULT_WINDOW)
+  const [targetWindow, setTargetWindow] = useState<WindowState>(DEFAULT_WINDOW)
+  const [sourceGrid, setSourceGrid] = useState<GridData>()
+  const [targetGrid, setTargetGrid] = useState<GridData>()
+  const [loadingSource, setLoadingSource] = useState(false)
+  const [loadingTarget, setLoadingTarget] = useState(false)
+  const [selectedCell, setSelectedCell] = useState<CellRef>()
+  const [linkedCell, setLinkedCell] = useState<CellRef>()
+  const [activeMapping, setActiveMapping] = useState<Mapping>()
+  const [activeIssue, setActiveIssue] = useState<Issue>()
+
+  useEffect(() => {
+    setDetail(undefined)
+    setError('')
+    setSelectedCell(undefined)
+    setLinkedCell(undefined)
+    setActiveMapping(undefined)
+    setActiveIssue(undefined)
+    api.job(job.job_id)
+      .then((payload) => {
+        setDetail(payload)
+        const source = payload.sourceSheets.includes('Excavation Correlation')
+          ? 'Excavation Correlation'
+          : payload.sourceSheets[0] ?? ''
+        const target = payload.targetSheets.includes('Excavation Correlation')
+          ? 'Excavation Correlation'
+          : payload.targetSheets[0] ?? ''
+        setSourceSheet(source)
+        setTargetSheet(target)
+        setSourceWindow(DEFAULT_WINDOW)
+        setTargetWindow(DEFAULT_WINDOW)
+      })
+      .catch((reason: Error) => setError(reason.message))
+  }, [job.job_id])
+
+  useEffect(() => {
+    if (!sourceSheet) return
+    let cancelled = false
+    setLoadingSource(true)
+    api.grid(job.job_id, 'source', sourceSheet, sourceWindow.rowStart, sourceWindow.rowStart + 89, sourceWindow.columnStart, sourceWindow.columnStart + 39)
+      .then((payload) => { if (!cancelled) setSourceGrid(payload) })
+      .catch((reason: Error) => { if (!cancelled) setError(reason.message) })
+      .finally(() => { if (!cancelled) setLoadingSource(false) })
+    return () => { cancelled = true }
+  }, [job.job_id, sourceSheet, sourceWindow])
+
+  useEffect(() => {
+    if (!targetSheet) return
+    let cancelled = false
+    setLoadingTarget(true)
+    api.grid(job.job_id, 'target', targetSheet, targetWindow.rowStart, targetWindow.rowStart + 89, targetWindow.columnStart, targetWindow.columnStart + 39)
+      .then((payload) => { if (!cancelled) setTargetGrid(payload) })
+      .catch((reason: Error) => { if (!cancelled) setError(reason.message) })
+      .finally(() => { if (!cancelled) setLoadingTarget(false) })
+    return () => { cancelled = true }
+  }, [job.job_id, targetSheet, targetWindow])
+
+  const revealCell = useCallback((cell: CellRef) => {
+    const next = { rowStart: Math.max(1, cell.row - 16), columnStart: Math.max(1, cell.column - 3) }
+    if (cell.side === 'source') {
+      setSourceSheet(cell.sheet)
+      setSourceWindow(next)
+    } else {
+      setTargetSheet(cell.sheet)
+      setTargetWindow(next)
+    }
+  }, [])
+
+  const selectMapping = useCallback((mapping: Mapping, selectedSide: 'source' | 'target', issue?: Issue) => {
+    const source = mappingSourceCell(mapping)
+    const target = mappingTargetCell(mapping, targetSheet)
+    const selected = selectedSide === 'source' ? source : target
+    const linked = selectedSide === 'source' ? target : source
+    setActiveMapping(mapping)
+    setActiveIssue(issue)
+    setSelectedCell(selected)
+    setLinkedCell(linked)
+    if (selected) revealCell(selected)
+    if (linked) revealCell(linked)
+  }, [revealCell, targetSheet])
+
+  const handleCellClick = (cell: CellRef) => {
+    if (!detail) return
+    const directIssue = cell.side === 'target'
+      ? detail.issues.find((item) => cellMatch(cell, item.target_row, item.target_col))
+      : undefined
+    const relatedRcaIssue = cell.side === 'target' && cell.column === 83
+      ? detail.issues.find((item) => Number(item.target_row) === cell.row && (
+          item.issue_code === 'MANUAL_RCA_REQUIRED'
+          || item.issue_code === 'EXISTING_RCA_CATEGORY_FALLBACK'
+          || item.issue_code === 'RCA_MAPPING_REVIEW_REQUIRED'
+          || item.issue_code === 'RCA_PAIR_MISMATCH'
+        ))
+      : undefined
+    const issue = directIssue ?? relatedRcaIssue
+    if (issue) {
+      handleIssue(issue)
+      return
+    }
+    const mapping = cell.side === 'target'
+      ? detail.mappings.find((item) => cellMatch(cell, item.targetRow, item.targetColumn))
+      : detail.mappings.find((item) => cellMatch(cell, item.sourceRow, item.sourceColumn, item.sourceSheet))
+    setSelectedCell(cell)
+    setActiveIssue(undefined)
+    if (!mapping) {
+      setActiveMapping(undefined)
+      const lineage = cell.side === 'source'
+        ? detail.rowLineage.find((item) => item.source_sheet === cell.sheet && Number(item.source_row) === cell.row)
+        : detail.rowLineage.find((item) => Number(item.target_row) === cell.row)
+      const rowLink = lineage && cell.side === 'source'
+        ? { side: 'target' as const, sheet: targetSheet, row: Number(lineage.target_row), column: 2 }
+        : lineage
+          ? { side: 'source' as const, sheet: String(lineage.source_sheet), row: Number(lineage.source_row), column: 1 }
+          : undefined
+      setLinkedCell(rowLink)
+      if (rowLink) revealCell(rowLink)
+      return
+    }
+    selectMapping(mapping, cell.side)
+  }
+
+  function handleIssue(issue: Issue) {
+    if (!detail) return
+    setActiveIssue(issue)
+    if (issue.performance_evidence && issue.target_row && issue.target_col) {
+      const target = {
+        side: 'target' as const,
+        sheet: targetSheet,
+        row: Number(issue.target_row),
+        column: Number(issue.target_col),
+      }
+      const relatedColumns = performanceRelatedColumns(issue.performance_evidence)
+      const prerequisites = detail.mappings.filter((item) =>
+        Number(item.targetRow) === Number(issue.target_row)
+        && relatedColumns.includes(Number(item.targetColumn))
+        && item.sourceColumn,
+      )
+      const evidenceInputs = issue.performance_evidence.inputs ?? {}
+      const prerequisite = prerequisites.find((item) => {
+        const value = evidenceInputs[numberToColumn(Number(item.targetColumn))]
+        return value === null || value === undefined || value === ''
+      }) ?? prerequisites[0]
+      const source = prerequisite && mappingSourceCell(prerequisite)
+      setActiveMapping(undefined)
+      setSelectedCell(target)
+      setLinkedCell(source)
+      revealCell(target)
+      if (source) revealCell(source)
+      return
+    }
+    const explicitSource = issue.source_sheet && issue.source_row && issue.source_column
+      ? {
+          side: 'source' as const,
+          sheet: issue.source_sheet,
+          row: Number(issue.source_row),
+          column: Number(issue.source_column),
+        }
+      : undefined
+    let mapping = issue.target_row
+      ? detail.mappings.find((item) => Number(item.targetRow) === Number(issue.target_row) && (!issue.target_col || Number(item.targetColumn) === Number(issue.target_col)))
+      : undefined
+    const mappingSource = mapping && (explicitSource ?? mappingSourceCell(mapping))
+    if (mapping && mappingSource) {
+      const target = mappingTargetCell(mapping, targetSheet)
+      const source = mappingSource
+      setActiveMapping(mapping)
+      setSelectedCell(target ?? source)
+      setLinkedCell(target ? source : undefined)
+      if (target) revealCell(target)
+      if (source) revealCell(source)
+      return
+    }
+    const relatedColumns = issue.issue_code === 'CALCULATION_OUTPUT_INCOMPLETE'
+      ? CALCULATION_RELATED_COLUMNS[Number(issue.target_col)] ?? []
+      : issue.issue_code
+        ? REVIEW_RELATED_COLUMNS[issue.issue_code] ?? []
+        : []
+    const relatedMapping = issue.target_row
+      ? detail.mappings.find((item) =>
+          Number(item.targetRow) === Number(issue.target_row)
+          && relatedColumns.includes(Number(item.targetColumn))
+          && item.sourceColumn,
+        )
+      : undefined
+    if (issue.target_row && relatedMapping) {
+      const target = { side: 'target' as const, sheet: targetSheet, row: Number(issue.target_row), column: Number(issue.target_col || 1) }
+      const source = mappingSourceCell(relatedMapping)
+      setSelectedCell(target)
+      setLinkedCell(source)
+      setActiveMapping(relatedMapping)
+      revealCell(target)
+      if (source) revealCell(source)
+      return
+    }
+    if (issue.target_row) {
+      const cell = { side: 'target' as const, sheet: targetSheet, row: Number(issue.target_row), column: Number(issue.target_col || 1) }
+      setSelectedCell(cell)
+      setLinkedCell(explicitSource)
+      setActiveMapping(undefined)
+      revealCell(cell)
+      if (explicitSource) revealCell(explicitSource)
+    } else if (explicitSource) {
+      setSelectedCell(explicitSource)
+      setLinkedCell(undefined)
+      setActiveMapping(undefined)
+      revealCell(explicitSource)
+    }
+  }
+
+  const issueCells = useMemo<CellRef[]>(() => {
+    if (!detail) return []
+    return detail.issues.flatMap((issue) => {
+      if (issue.target_row && issue.target_col && targetSheet) {
+        return [{ side: 'target' as const, sheet: targetSheet, row: Number(issue.target_row), column: Number(issue.target_col) }]
+      }
+      if (issue.source_row && issue.source_sheet) {
+        const mapping = detail.mappings.find((item) => Number(item.sourceRow) === Number(issue.source_row) && item.sourceSheet === issue.source_sheet && item.sourceColumn)
+        const cell = mapping && mappingSourceCell(mapping)
+        return cell ? [cell] : []
+      }
+      return []
+    })
+  }, [detail, targetSheet])
+
+  const issueGroups = useMemo(() => {
+    const grouped = new Map<string, Issue[]>()
+    for (const issue of detail?.issues ?? []) {
+      const key = issue.issue_code ?? 'REVIEW_REQUIRED'
+      grouped.set(key, [...(grouped.get(key) ?? []), issue])
+    }
+    return [...grouped.entries()].sort((a, b) => b[1].length - a[1].length)
+  }, [detail])
+
+  const sourceColumnHeaders = useMemo(() => {
+    const headers: Record<number, string> = {}
+    for (const mapping of detail?.mappings ?? []) {
+      if (mapping.sourceSheet === sourceSheet && mapping.sourceColumn && mapping.sourceHeader) {
+        headers[Number(mapping.sourceColumn)] = mapping.sourceHeader
+      }
+    }
+    return headers
+  }, [detail, sourceSheet])
+
+  const targetColumnHeaders = useMemo(() => {
+    const headers: Record<number, string> = {}
+    for (const row of detail?.columnMapping ?? []) {
+      if (row.target_col && row.target_name) headers[Number(row.target_col)] = String(row.target_name)
+    }
+    for (const mapping of detail?.mappings ?? []) {
+      if (mapping.targetColumn && mapping.targetHeader) headers[Number(mapping.targetColumn)] = mapping.targetHeader
+    }
+    return headers
+  }, [detail])
+
+  const inspectorSourceCell = [selectedCell, linkedCell].find((cell) => cell?.side === 'source')
+  const inspectorTargetCell = [selectedCell, linkedCell].find((cell) => cell?.side === 'target')
+
+  if (!detail && !error) {
+    return <Stack spacing={2}><Skeleton height={55} /><Skeleton variant="rounded" height={650} /></Stack>
+  }
+
+  return (
+    <Stack spacing={1.5}>
+      <Stack direction={{ xs: 'column', md: 'row' }} justifyContent="space-between" alignItems={{ md: 'center' }} gap={1}>
+        <Stack direction="row" alignItems="center" gap={1}>
+          <Button startIcon={<ArrowBackIcon />} onClick={onBack}>Dashboard</Button>
+          <Divider orientation="vertical" flexItem />
+          <Box>
+            <Typography variant="h5">{job.contract_id}</Typography>
+            <Typography color="text.secondary" variant="body2">Source-to-target evidence viewer</Typography>
+          </Box>
+        </Stack>
+        <Stack direction="row" gap={1} flexWrap="wrap">
+          <Chip label={job.status?.replaceAll('_', ' ') ?? 'RUNNING'} color={job.status?.startsWith('FAILED') ? 'error' : 'default'} />
+          <Chip label={`${detail?.mappings.length ?? 0} mapped cells`} variant="outlined" />
+          <Chip label={`${detail?.issues.length ?? 0} findings`} variant="outlined" />
+        </Stack>
+      </Stack>
+
+      <Paper variant="outlined" className="source-identity">
+        <Box className="source-identity-heading">
+          <Typography variant="overline" color="text.secondary">Original source</Typography>
+          <Typography variant="subtitle2">Workbook provenance</Typography>
+        </Box>
+        <Box className="source-identity-item">
+          <Typography variant="caption" color="text.secondary">Year</Typography>
+          <Typography variant="body2" fontWeight={800}>{job.source_year ?? 'Unknown'}</Typography>
+        </Box>
+        <Box className="source-identity-item">
+          <Typography variant="caption" color="text.secondary">Type</Typography>
+          <Typography variant="body2" fontWeight={800}>{job.source_type ?? 'Unclassified'}</Typography>
+        </Box>
+        <Box className="source-identity-file">
+          <Typography variant="caption" color="text.secondary">File</Typography>
+          <Tooltip title={job.source_workbook ?? ''} placement="bottom-start">
+            <Typography variant="body2" fontWeight={800}>{job.source_file ?? job.source_workbook?.split(/[\\/]/).at(-1) ?? 'Unknown workbook'}</Typography>
+          </Tooltip>
+        </Box>
+      </Paper>
+
+      {error && <Alert severity="error" onClose={() => setError('')}>{error}</Alert>}
+      {!job.output_exists && <Alert severity="warning">This job has no migrated workbook yet. Source evidence and register diagnostics remain available.</Alert>}
+
+      <Box className="compare-layout">
+        <Box className="compare-main">
+          <Stack direction={{ xs: 'column', xl: 'row' }} gap={1} mb={1}>
+            <WindowControls
+              label="Original workbook"
+              sheets={detail?.sourceSheets ?? []}
+              sheet={sourceSheet}
+              setSheet={setSourceSheet}
+              window={sourceWindow}
+              setWindow={setSourceWindow}
+              maxRow={sourceGrid?.maxRow}
+              maxColumn={sourceGrid?.maxColumn}
+            />
+            <WindowControls
+              label="Migrated workbook"
+              sheets={detail?.targetSheets ?? []}
+              sheet={targetSheet}
+              setSheet={setTargetSheet}
+              window={targetWindow}
+              setWindow={setTargetWindow}
+              maxRow={targetGrid?.maxRow}
+              maxColumn={targetGrid?.maxColumn}
+            />
+          </Stack>
+
+          {inspectorSourceCell && inspectorTargetCell && (
+            <Paper variant="outlined" className="lineage-trace">
+              <Stack direction={{ xs: 'column', md: 'row' }} alignItems={{ md: 'center' }} gap={1}>
+                <Typography variant="overline" color="primary.main">Ported row</Typography>
+                <Chip size="small" color="success" variant="outlined" label={`Original ${cellLabel(inspectorSourceCell, true)}`} />
+                <ArrowForwardIcon fontSize="small" color="action" />
+                <Chip size="small" color="primary" variant="outlined" label={`Migrated ${cellLabel(inspectorTargetCell)}`} />
+                <Typography variant="body2" color="text.secondary">
+                  {activeMapping
+                    ? `${activeMapping.sourceHeader ?? sourceColumnHeaders[inspectorSourceCell.column] ?? 'Original column'} → ${activeMapping.targetHeader ?? targetColumnHeaders[inspectorTargetCell.column] ?? 'migrated column'}`
+                    : 'This row was ported, but the selected cell has no one-to-one target column.'}
+                </Typography>
+              </Stack>
+            </Paper>
+          )}
+
+          <Box className="grid-pair">
+            <LineageGrid
+              title="Original"
+              data={sourceGrid}
+              loading={loadingSource}
+              selected={selectedCell}
+              linked={linkedCell}
+              issueCells={issueCells}
+              columnHeaders={sourceColumnHeaders}
+              highlightedRow={inspectorSourceCell?.row}
+              onCellClick={handleCellClick}
+              darkMode={darkMode}
+            />
+            <LineageGrid
+              title="Migrated"
+              data={targetGrid}
+              loading={loadingTarget}
+              selected={selectedCell}
+              linked={linkedCell}
+              issueCells={issueCells}
+              columnHeaders={targetColumnHeaders}
+              highlightedRow={inspectorTargetCell?.row}
+              onCellClick={handleCellClick}
+              darkMode={darkMode}
+            />
+          </Box>
+
+          {activeIssue ? (
+            <IssueInspector issue={activeIssue} mapping={activeMapping} mappings={detail?.mappings ?? []} sourceCell={inspectorSourceCell} targetCell={inspectorTargetCell} />
+          ) : (
+            <MappingInspector mapping={activeMapping} sourceCell={activeMapping && mappingSourceCell(activeMapping)} targetCell={activeMapping && mappingTargetCell(activeMapping, targetSheet)} />
+          )}
+        </Box>
+
+        <Paper className="issues-panel" variant="outlined">
+          <Stack direction="row" alignItems="center" gap={1} mb={0.5}>
+            <ErrorOutlineIcon color="error" />
+            <Typography variant="h6">Why this needs attention</Typography>
+          </Stack>
+          <Typography color="text.secondary" variant="body2" mb={1.5}>
+            Select a cause, then a row. The related source and migrated cells will move into view.
+          </Typography>
+          {issueGroups.length === 0 && <Alert severity="success">No audit findings for this contract.</Alert>}
+          <Stack spacing={1} className="issue-list">
+            {issueGroups.map(([code, issues]) => (
+              <Card key={code} variant="outlined" className="issue-card">
+                <CardContent sx={{ p: '12px !important' }}>
+                  <Stack direction="row" justifyContent="space-between" alignItems="center" gap={1}>
+                    <Tooltip title={code}><Typography variant="subtitle2" className="cause-title">{code.replaceAll('_', ' ')}</Typography></Tooltip>
+                    <Chip size="small" label={issues.length} />
+                  </Stack>
+                  <Stack direction="column" gap={0.6} mt={1} className="issue-row-list">
+                    {issues.map((issue, index) => (
+                      <Button key={`${code}-${index}`} size="small" variant={activeIssue === issue ? 'contained' : 'outlined'} onClick={() => handleIssue(issue)} className="issue-row-button">
+                        {issueButtonLabel(issue)}
+                      </Button>
+                    ))}
+                  </Stack>
+                  <Typography variant="caption" color="text.secondary" display="block" mt={1}>
+                    {issues[0]?.reason || 'See the selected row and cell evidence.'}
+                  </Typography>
+                </CardContent>
+              </Card>
+            ))}
+          </Stack>
+        </Paper>
+      </Box>
+    </Stack>
+  )
+}
+
+function WindowControls({ label, sheets, sheet, setSheet, window, setWindow, maxRow, maxColumn }: {
+  label: string
+  sheets: string[]
+  sheet: string
+  setSheet: (value: string) => void
+  window: WindowState
+  setWindow: (value: WindowState) => void
+  maxRow?: number
+  maxColumn?: number
+}) {
+  return (
+    <Paper variant="outlined" sx={{ p: 1, flex: 1 }}>
+      <Stack direction={{ xs: 'column', sm: 'row' }} gap={1} alignItems={{ sm: 'center' }}>
+        <Typography variant="caption" fontWeight={800} sx={{ minWidth: 112 }}>{label}</Typography>
+        <FormControl size="small" sx={{ minWidth: 190, flex: 1 }}>
+          <InputLabel>Worksheet</InputLabel>
+          <Select label="Worksheet" value={sheet} onChange={(event) => setSheet(event.target.value)}>
+            {sheets.map((name) => <MenuItem key={name} value={name}>{name}</MenuItem>)}
+          </Select>
+        </FormControl>
+        <TextField
+          size="small"
+          type="number"
+          label="Row"
+          value={window.rowStart}
+          onChange={(event) => setWindow({ ...window, rowStart: Math.max(1, Number(event.target.value)) })}
+          inputProps={{ min: 1, max: maxRow }}
+          sx={{ width: 95 }}
+        />
+        <TextField
+          size="small"
+          type="number"
+          label="Column"
+          value={window.columnStart}
+          onChange={(event) => setWindow({ ...window, columnStart: Math.max(1, Number(event.target.value)) })}
+          inputProps={{ min: 1, max: maxColumn }}
+          sx={{ width: 95 }}
+        />
+      </Stack>
+    </Paper>
+  )
+}
+
+function IssueInspector({ issue, mapping, mappings, sourceCell, targetCell }: {
+  issue: Issue
+  mapping?: Mapping
+  mappings: Mapping[]
+  sourceCell?: CellRef
+  targetCell?: CellRef
+}) {
+  const evidence = issue.performance_evidence
+  if (evidence?.field) {
+    const related = performanceRelatedColumns(evidence)
+    const inputs = evidence.inputs ?? {}
+    const inputDetails = related.map((column) => {
+      const rowMapping = mappings.find((item) => Number(item.targetRow) === Number(issue.target_row) && Number(item.targetColumn) === column)
+      const headerMapping = rowMapping ?? mappings.find((item) => Number(item.targetColumn) === column && item.targetHeader)
+      const letter = numberToColumn(column)
+      const value = inputs[letter]
+      return {
+        column,
+        letter,
+        value,
+        blank: value === null || value === undefined || value === '',
+        targetHeader: headerMapping?.targetHeader ?? `Target column ${letter}`,
+        sourceHeader: rowMapping?.sourceHeader ?? headerMapping?.sourceHeader,
+      }
+    })
+    return (
+      <Card variant="outlined" className="evidence-inspector">
+        <CardContent>
+          <Stack direction={{ xs: 'column', lg: 'row' }} justifyContent="space-between" gap={1}>
+            <Box>
+              <Typography variant="overline" color="error.main">Performance output incomplete</Typography>
+              <Typography variant="h6">{PERFORMANCE_LABELS[evidence.field] ?? evidence.field.toUpperCase()} · target row {issue.target_row}</Typography>
+              <Typography color="text.secondary" variant="body2">{PERFORMANCE_HELP[evidence.field]}</Typography>
+            </Box>
+            <Stack direction="row" gap={0.7} flexWrap="wrap" alignContent="flex-start">
+              <Chip size="small" label={`${Math.round((evidence.certainty ?? 0.8) * 100)}% certainty`} />
+              {evidence.group && <Chip size="small" label={`Feature: ${evidence.group}`} />}
+              {evidence.tech && <Chip size="small" label={`Technology: ${evidence.tech}`} />}
+            </Stack>
+          </Stack>
+          <Paper variant="outlined" className="performance-rule">
+            <Typography variant="overline" color="primary.main">Rule used</Typography>
+            <Typography variant="body2">{PERFORMANCE_RULES[evidence.field] ?? PERFORMANCE_HELP[evidence.field]}</Typography>
+          </Paper>
+          <Alert severity="warning" sx={{ my: 1.2 }}>
+            <strong>Why it is blank:</strong> {evidence.reason || 'A required performance input could not be resolved.'}
+          </Alert>
+          <Stack direction="row" gap={0.7} flexWrap="wrap" mb={1}>
+            {sourceCell && <Chip size="small" color="success" variant="outlined" label={`Original link: ${cellLabel(sourceCell, true)}`} />}
+            {targetCell && <Chip size="small" color="primary" variant="outlined" label={`Migrated link: ${cellLabel(targetCell)}`} />}
+          </Stack>
+          {related.length > 0 && (
+            <Box>
+              <Typography variant="subtitle2">Required inputs and column key</Typography>
+              <Typography variant="caption" color="text.secondary">Red rows are blank or unresolved. Hover a row for its original-column name.</Typography>
+              <Box className="performance-input-grid" mt={0.75}>
+                {inputDetails.map((input) => (
+                  <Tooltip
+                    key={input.letter}
+                    placement="top-start"
+                    title={`${input.letter} = ${input.targetHeader}${input.sourceHeader ? `; original column: ${input.sourceHeader}` : ''}`}
+                  >
+                    <Box className={`performance-input-row ${input.blank ? 'input-missing' : ''}`}>
+                      <Chip size="small" color={input.blank ? 'error' : 'default'} label={input.letter} />
+                      <Box className="performance-input-name">
+                        <Typography variant="body2" fontWeight={700}>{input.targetHeader}</Typography>
+                        {input.sourceHeader && <Typography variant="caption" color="text.secondary">Original: {input.sourceHeader}</Typography>}
+                      </Box>
+                      <Typography variant="body2" fontWeight={700}>{displayValue(input.value)}</Typography>
+                    </Box>
+                  </Tooltip>
+                ))}
+              </Box>
+            </Box>
+          )}
+          {evidence.spec_inputs && (
+            <Stack direction="row" gap={0.7} flexWrap="wrap" mt={1}>
+              {Object.entries(evidence.spec_inputs).map(([name, value]) => (
+                <Chip key={name} size="small" variant="outlined" label={`${name}: ${displayValue(value)}`} />
+              ))}
+            </Stack>
+          )}
+        </CardContent>
+      </Card>
+    )
+  }
+
+  const derivedRule = derivedRuleForIssue(issue)
+  const derivedInputs = (derivedRule?.columns ?? []).map((column) => {
+    const rowMapping = mappings.find((item) => Number(item.targetRow) === Number(issue.target_row) && Number(item.targetColumn) === column)
+    const headerMapping = rowMapping ?? mappings.find((item) => Number(item.targetColumn) === column && item.targetHeader)
+    const value = rowMapping?.persistedValue ?? rowMapping?.expectedValue
+    return {
+      column,
+      value,
+      blank: value === null || value === undefined || value === '',
+      targetHeader: headerMapping?.targetHeader ?? `Target column ${numberToColumn(column)}`,
+      sourceHeader: rowMapping?.sourceHeader ?? headerMapping?.sourceHeader,
+    }
+  })
+  const linkedSourceMapping = sourceCell
+    ? mappings.find((item) => Number(item.sourceRow) === sourceCell.row && Number(item.sourceColumn) === sourceCell.column && item.sourceSheet === sourceCell.sheet)
+    : undefined
+
+  return (
+    <Card variant="outlined" className="evidence-inspector">
+      <CardContent>
+        <Typography variant="overline" color="warning.main">{issue.kind === 'review' ? 'Business review' : 'Validation finding'}</Typography>
+        <Typography variant="h6">{issue.issue_code?.replaceAll('_', ' ') ?? 'Review required'}</Typography>
+        <Stack direction="row" gap={0.7} flexWrap="wrap" my={1}>
+          {targetCell && <Chip size="small" color="primary" variant="outlined" label={`Migrated link: ${issue.target_header ?? numberToColumn(targetCell.column)} · ${cellLabel(targetCell)}`} />}
+          {sourceCell && <Chip size="small" color="success" variant="outlined" label={`Original link: ${cellLabel(sourceCell, true)}`} />}
+          {issue.source_value !== undefined && <Chip size="small" variant="outlined" label={`Source value: ${displayValue(issue.source_value)}`} />}
+        </Stack>
+        {derivedRule && (
+          <Paper variant="outlined" className="performance-rule" sx={{ mb: 1.2 }}>
+            <Typography variant="overline" color="primary.main">{derivedRule.title}</Typography>
+            <Typography variant="body2">{derivedRule.rule}</Typography>
+            <Box className="performance-input-grid" mt={1}>
+              {derivedInputs.map((input) => (
+                <Tooltip
+                  key={input.column}
+                  placement="top-start"
+                  title={`${numberToColumn(input.column)} = ${input.targetHeader}${input.sourceHeader ? `; original column: ${input.sourceHeader}` : ''}`}
+                >
+                  <Box className={`performance-input-row ${input.blank ? 'input-missing' : ''}`}>
+                    <Chip size="small" color={input.blank ? 'error' : 'default'} label={numberToColumn(input.column)} />
+                    <Box className="performance-input-name">
+                      <Typography variant="body2" fontWeight={700}>{input.targetHeader}</Typography>
+                      {input.sourceHeader && <Typography variant="caption" color="text.secondary">Original: {input.sourceHeader}</Typography>}
+                    </Box>
+                    <Typography variant="body2" fontWeight={700}>{displayValue(input.value)}</Typography>
+                  </Box>
+                </Tooltip>
+              ))}
+            </Box>
+          </Paper>
+        )}
+        {mapping && (
+          <Box mb={1.2}>
+            <Typography variant="caption" color="text.secondary" display="block" mb={0.5}>
+              Related input: {mapping.sourceHeader ?? linkedSourceMapping?.sourceHeader ?? 'original field'} → {mapping.targetHeader ?? 'migrated field'}
+            </Typography>
+            <Stack direction={{ xs: 'column', lg: 'row' }} gap={1.5} alignItems={{ lg: 'center' }}>
+              <Box className="value-block">
+                <Typography variant="caption" color="text.secondary">Original value</Typography>
+                <Typography variant="body2" fontWeight={700}>{displayValue(mapping.oldValue)}</Typography>
+              </Box>
+              <ArrowForwardIcon color="action" />
+              <Box className="value-block">
+                <Typography variant="caption" color="text.secondary">Expected correction</Typography>
+                <Typography variant="body2" fontWeight={700}>{displayValue(mapping.expectedValue)}</Typography>
+              </Box>
+              <ArrowForwardIcon color="action" />
+              <Box className="value-block">
+                <Typography variant="caption" color="text.secondary">Migrated value</Typography>
+                <Typography variant="body2" fontWeight={700}>{displayValue(mapping.persistedValue)}</Typography>
+              </Box>
+            </Stack>
+          </Box>
+        )}
+        <Alert severity="warning" variant="outlined">
+          <strong>Why this is missing or needs review:</strong> {issue.reason || 'This field needs a human decision before it can be accepted.'}
+        </Alert>
+      </CardContent>
+    </Card>
+  )
+}
+
+function MappingInspector({ mapping, sourceCell, targetCell }: { mapping?: Mapping; sourceCell?: CellRef; targetCell?: CellRef }) {
+  if (!mapping) {
+    return (
+      <Alert icon={<CenterFocusStrongIcon />} severity="info" sx={{ mt: 1 }}>
+        Click any migrated cell to show its original cell, mapping treatment, values, and explanation. Click an original cell to trace it forward.
+      </Alert>
+    )
+  }
+  return (
+    <Card variant="outlined" sx={{ mt: 1 }}>
+      <CardContent sx={{ py: '12px !important' }}>
+        <Stack direction={{ xs: 'column', lg: 'row' }} gap={1.5} alignItems={{ lg: 'center' }}>
+          <Box className="value-block">
+            <Typography variant="caption" color="text.secondary">Original {sourceCell ? cellLabel(sourceCell, true) : 'not supplied'}</Typography>
+            <Typography variant="body2" fontWeight={700}>{displayValue(mapping.oldValue)}</Typography>
+          </Box>
+          <ArrowForwardIcon color="action" />
+          <Box className="value-block">
+            <Typography variant="caption" color="text.secondary">Expected · {mapping.treatment ?? mapping.category}</Typography>
+            <Typography variant="body2" fontWeight={700}>{displayValue(mapping.expectedValue)}</Typography>
+          </Box>
+          <ArrowForwardIcon color="action" />
+          <Box className="value-block">
+            <Typography variant="caption" color="text.secondary">Migrated {targetCell ? cellLabel(targetCell) : ''}</Typography>
+            <Typography variant="body2" fontWeight={700}>{displayValue(mapping.persistedValue)}</Typography>
+          </Box>
+          <Chip label={mapping.status ?? 'UNKNOWN'} color={mapping.status === 'MATCH' ? 'success' : 'warning'} size="small" />
+        </Stack>
+        {[83, 84].includes(Number(mapping.targetColumn)) && (
+          <Paper variant="outlined" className="performance-rule">
+            <Typography variant="overline" color="primary.main">RCA Error / Category rule</Typography>
+            <Typography variant="body2">
+              Main RCA Category is derived only from the exact approved pair for Main RCA Error. If any initial POD, POI or POS result is 0, both fields are required; an unknown or blank source error leaves the pair for review.
+            </Typography>
+          </Paper>
+        )}
+        <Typography variant="body2" color="text.secondary" mt={1}>{mapping.reason || 'No additional mapping note.'}</Typography>
+      </CardContent>
+    </Card>
+  )
+}

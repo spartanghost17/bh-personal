@@ -136,22 +136,23 @@ class MigrationRegressionTests(unittest.TestCase):
             self.assertAlmostEqual(plan['writes'][(6+i, 74)]['value'], (2+i)*25.4)
             self.assertEqual(plan['writes'][(6+i, 9)]['value'], base.contract_id)
 
-    def test_invalid_measurement_cannot_reach_vba(self):
+    def test_invalid_measurement_is_left_blank_and_cannot_reach_vba(self):
         base=self.stage['contracts']['452055_26B'][0]
         values=list(base.values);values[41]='-'
         record=replace(base,values=tuple(values))
-        with self.assertRaises(self.ns['MigrationFailure']) as error:
-            self.ns['plan_contract']([record],self.authorities)
-        self.assertEqual(error.exception.code,'NON_NUMERIC_SOURCE_MEASUREMENT')
-        self.assertIn('AP',str(error.exception))
-        self.assertIn('VBA not started',str(error.exception))
+        plan=self.ns['plan_contract']([record],self.authorities)
+        review=next(r for r in plan['reviews'] if r['issue_code']=='NON_NUMERIC_SOURCE_MEASUREMENT')
+        self.assertEqual(review['source_column'],42)
+        self.assertIsNone(plan['writes'][(6,review['target_col'])]['value'])
+        self.assertIn('migrated with target blank',review['reason'])
 
-    def test_unapproved_feature_cannot_be_accepted_as_other(self):
+    def test_unapproved_feature_is_blank_and_never_accepted_as_other(self):
         base=self.stage['contracts']['452055_26B'][0]
         values=list(base.values);values[15]='unapproved feature'
-        with self.assertRaises(self.ns['MigrationFailure']) as error:
-            self.ns['plan_contract']([replace(base,values=tuple(values))],self.authorities)
-        self.assertEqual(error.exception.code,'TARGET_DROPDOWN_REVIEW_REQUIRED')
+        plan=self.ns['plan_contract']([replace(base,values=tuple(values))],self.authorities)
+        review=next(r for r in plan['reviews'] if r['issue_code']=='TARGET_DROPDOWN_REVIEW_REQUIRED')
+        self.assertEqual(review['target_col'],18)
+        self.assertIsNone(plan['writes'][(6,18)]['value'])
 
     def test_hidden_rows_and_blank_gaps_are_not_dropped(self):
         base = self.stage['contracts']['452055_26B'][0]
@@ -172,6 +173,17 @@ class MigrationRegressionTests(unittest.TestCase):
             book.close()
             stage = self.ns['extract_source'](path, self.authorities)
             self.assertEqual([r.source_excel_row for r in stage['contracts'][base.contract_id]], [5, 300])
+            with patch.dict(self.ns, {'INCLUDE_FILTERED_HIDDEN_ROWS': False}):
+                stage = self.ns['extract_source'](path, self.authorities)
+            self.assertEqual([r.source_excel_row for r in stage['contracts'][base.contract_id]], [300])
+            self.assertTrue(any(r['source_row'] == 5 and r['reason'] == 'HIDDEN_OR_FILTERED_ROW_EXCLUDED'
+                                for r in stage['rejected']))
+
+    def test_hidden_row_control_changes_checkpoint_fingerprint(self):
+        included = self.ns['fingerprint'](self.ns['PILOT_SOURCE'])
+        with patch.dict(self.ns, {'INCLUDE_FILTERED_HIDDEN_ROWS': False}):
+            excluded = self.ns['fingerprint'](self.ns['PILOT_SOURCE'])
+        self.assertNotEqual(included, excluded)
 
     def test_new_schema_skips_legacy_resolution(self):
         stage = self.ns['extract_source'](self.ns['TEMPLATE_PATH'], self.authorities)
@@ -223,12 +235,31 @@ class MigrationRegressionTests(unittest.TestCase):
 
     def test_approved_quarters_map_to_start_months(self):
         for quarter,month in [(1,1),(2,4),(3,7),(4,10)]:
-            for value in (f'2023 Q{quarter}',f'Q{quarter} 2023',f'2023-Q{quarter}'):
+            for value in (f'2023 Q{quarter}',f'Q{quarter} 2023',f'2023-Q{quarter}',
+                          f'2023 Quarter {quarter}',f'q{quarter} 2023'):
                 self.assertEqual(self.ns['parse_period'](value),datetime(2023,month,1))
         base=self.stage['contracts']['452055_26B'][:1]
         plan=self.ns['plan_contract'](base,self.authorities)
         self.assertEqual(plan['writes'][(6,2)]['value'],datetime(2023,10,1))
         self.assertFalse(any(r['issue_code']=='PERIOD_AUTHORITY_CONFLICT' for r in plan['reviews']))
+
+    def test_year_only_or_blank_period_uses_ili_receive_month(self):
+        fallback=datetime(2024,3,29)
+        self.assertEqual(self.ns['parse_period'](2023,fallback),datetime(2024,3,1))
+        self.assertEqual(self.ns['parse_period'](None,'2021-11-29'),datetime(2021,11,1))
+        transformed=self.ns['transform_value']('period',2023,'Period',{}, {}, period_fallback=fallback)
+        self.assertEqual(transformed[0],datetime(2024,3,1))
+        self.assertEqual(transformed[1],'ILI_RECEIVE_DATE_FALLBACK')
+
+        base = self.stage['contracts']['452055_26B'][0]
+        values = list(base.values)
+        values[base.bindings[2]-1] = 2023
+        values[base.bindings[11]-1] = datetime(2024, 2, 10)
+        values[base.bindings[12]-1] = datetime(2024, 7, 10)
+        plan = self.ns['plan_contract']([replace(base, values=tuple(values))], self.authorities)
+        self.assertEqual(plan['writes'][(6,2)]['value'], datetime(2024,2,1))
+        review = next(r for r in plan['reviews'] if r['issue_code']=='PERIOD_INFERRED_FROM_ILI_RECEIVE_DATE')
+        self.assertIn('ILI Receive Date', review['reason'])
 
     def test_ambiguous_periods_are_flagged_and_dates_preserved(self):
         for value in ('2023 Q1 / 2024 Q2','2023 Q5','not a date','01/02/2023',None,2023):
@@ -314,6 +345,17 @@ class MigrationRegressionTests(unittest.TestCase):
     def test_incomplete_is_never_classified_as_com_failure(self):
         self.assertEqual(self.ns['classify_exception'](RuntimeError('Incomplete POD/POI/POS output')),
                          ('FAILED_VALIDATION','PERFORMANCE_OUTPUT_INCOMPLETE'))
+
+    def test_manual_rca_review_carries_source_and_rule_inputs(self):
+        records, plan, matrix, events = self.validation_fixture()
+        matrix[6][89] = 0
+        matrix[6][82] = matrix[6][83] = None
+        self.ns['validate_output'](matrix, records, plan, events, self.authorities)
+        review = next(item for item in plan['reviews']
+                      if item['issue_code'] == 'MANUAL_RCA_REQUIRED' and item['target_row'] == 6)
+        self.assertEqual(review['source_column'], records[0].bindings[84])
+        self.assertEqual(review['required_inputs']['CL POD (I)'], 0)
+        self.assertIn('exact approved', review['reason'])
 
     def validation_fixture(self):
         records = self.stage['contracts']['452055_26B'][:2]

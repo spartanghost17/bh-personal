@@ -18,3 +18,7 @@ migration_output/
 ~$*.xls*
 /tmp*.json
 .ipynb_checkpoints/
+visualisation/node_modules/
+visualisation/dist/
+visualisation/.vite/
+visualisation/.cache/

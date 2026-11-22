@@ -1,0 +1,61 @@
+# DIGDB Migration Review
+
+A local, read-only visualisation of the migration register, source workbooks,
+migrated workbooks, and cell-level audit evidence.
+
+## Start the app
+
+From `visualisation/`:
+
+```powershell
+npm install
+npm run dev
+```
+
+Open <http://127.0.0.1:5173>. The command starts both the Python API and the
+Vite frontend. It reads `discovery_output/optimized_migration` by default and
+does not modify any workbook.
+
+To serve a production build on one port:
+
+```powershell
+npm run build
+npm run serve
+```
+
+Then open <http://127.0.0.1:8765>.
+
+Set `DIGDB_OUTPUT_ROOT` before starting the app to review a different migration
+output directory.
+
+## What the colours mean
+
+- Blue: the cell selected by the reviewer.
+- Green: the cell on the other side linked by the audit trail.
+- Red: a validation or review finding.
+
+Clicking a migrated cell traces it to its original workbook cell. Clicking an
+original cell traces it forward. Selecting a failure in the right panel moves
+and centres both grids on the relevant cells. Performance findings explain
+whether POD (detection), POI (identification), or POS (sizing) is missing, why
+it could not be calculated, and which prerequisite cells were blank. Cause and
+row lists scroll independently with edge shadows even though their scrollbars
+are intentionally hidden.
+
+Grid headers keep both the Excel alias and full field name visible while rows
+scroll. Selecting evidence highlights the complete original and migrated rows
+and shows an explicit row/column lineage banner. Derived RCA and calculation
+findings include their governing rule, required columns, current values, and
+the exact original RCA cell where one exists.
+
+## File register and handoff exports
+
+The **File register** tab groups original files into Succeeded, Needs approval,
+Failed, and Skipped outcomes. Each audited file has a CSV download containing
+its affected rows, Excel column aliases, full column names, missing inputs,
+values, and reasons.
+
+**Download Emma handoff** creates one Excel workbook with a colour-coded
+`File Summary` sheet and a filterable `Findings` sheet covering the complete
+migration run. The workbook is generated from the current master register and
+audit files when it is requested.
