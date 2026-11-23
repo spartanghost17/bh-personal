@@ -276,7 +276,7 @@ export default function CompareView({ job, onBack, darkMode }: CompareViewProps)
     if (!sourceSheet) return
     let cancelled = false
     setLoadingSource(true)
-    api.grid(job.job_id, 'source', sourceSheet, sourceWindow.rowStart, sourceWindow.rowStart + 89, sourceWindow.columnStart, sourceWindow.columnStart + 39)
+    api.grid(job.job_id, 'source', sourceSheet, sourceWindow.rowStart, sourceWindow.rowStart + 89, 1, 120)
       .then((payload) => { if (!cancelled) setSourceGrid(payload) })
       .catch((reason: Error) => { if (!cancelled) setError(reason.message) })
       .finally(() => { if (!cancelled) setLoadingSource(false) })
@@ -287,7 +287,7 @@ export default function CompareView({ job, onBack, darkMode }: CompareViewProps)
     if (!targetSheet) return
     let cancelled = false
     setLoadingTarget(true)
-    api.grid(job.job_id, 'target', targetSheet, targetWindow.rowStart, targetWindow.rowStart + 89, targetWindow.columnStart, targetWindow.columnStart + 39)
+    api.grid(job.job_id, 'target', targetSheet, targetWindow.rowStart, targetWindow.rowStart + 89, 1, 120)
       .then((payload) => { if (!cancelled) setTargetGrid(payload) })
       .catch((reason: Error) => { if (!cancelled) setError(reason.message) })
       .finally(() => { if (!cancelled) setLoadingTarget(false) })

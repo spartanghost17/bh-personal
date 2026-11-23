@@ -89,7 +89,7 @@ export default function FileRegister({ jobs, onInspect }: { jobs: Job[]; onInspe
   return (
     <Stack spacing={1.5}>
       <Alert severity="info">
-        <strong>Emma handoff:</strong> download the bulk Excel workbook for a file-level summary and a filterable findings sheet. Use a row’s CSV button when you only need one original file.
+        <strong>Emma handoff:</strong> download the colour-coded bulk workbook, or use a row’s Excel button for one original file. CSV remains available for data processing but cannot contain formatting.
       </Alert>
       {downloadError && <Alert severity="error" onClose={() => setDownloadError('')}>{downloadError}</Alert>}
       <Card>
@@ -170,6 +170,20 @@ export default function FileRegister({ jobs, onInspect }: { jobs: Job[]; onInspe
                           <Button size="small" startIcon={<VisibilityOutlinedIcon />} onClick={() => onInspect(job)} disabled={!job.audit_exists && !job.source_exists}>
                             Inspect
                           </Button>
+                          <Tooltip title={job.audit_exists ? 'Download this file’s colour-coded row and column findings as Excel' : 'No audit findings file is available'}>
+                            <span>
+                              <Button
+                                size="small"
+                                component="a"
+                                href={job.audit_exists ? api.jobFindingsXlsxUrl(job.job_id) : undefined}
+                                download
+                                disabled={!job.audit_exists}
+                                startIcon={<DownloadOutlinedIcon />}
+                              >
+                                Excel
+                              </Button>
+                            </span>
+                          </Tooltip>
                           <Tooltip title={job.audit_exists ? 'Download this file’s row and column findings as CSV' : 'No audit findings file is available'}>
                             <span>
                               <Button

@@ -4,7 +4,7 @@ import csv
 import io
 from pathlib import Path
 
-from openpyxl import Workbook
+from openpyxl import Workbook, load_workbook
 
 from backend.server import MigrationRepository, outcome_category, parse_json_cell, row_dicts, source_identity
 
@@ -59,16 +59,19 @@ class RepositoryTests(unittest.TestCase):
             mapping = audit.active
             mapping.title = "Column Mapping"
             mapping.append(["target_col", "target_name", "source_name"])
+            mapping.append([19, "Feature Associations", None])
             mapping.append([28, "ID/OD location", "INT/EXT"])
             mapping.append([91, "POI (I)", None])
             evidence = audit.create_sheet("Performance Evidence")
             evidence.append(["target_excel_row", "field", "inputs", "reason"])
-            evidence.append([6, "poi_i", "{'R': 'Metal Loss', 'S': 'Near weld', 'AB': None, 'AO': 'Metal Loss', 'AP': 'Near weld', 'AY': 'External'}", "ID/OD identification input missing"])
+            evidence.append([6, "poi_i", "{'R': 'Metal Loss', 'S': None, 'AB': None, 'AO': 'Metal Loss', 'AP': 'Near weld', 'AY': 'External'}", "ID/OD identification input missing"])
             failures = audit.create_sheet("Validation Failures")
             failures.append(["issue_code", "target_row", "target_col", "expected", "actual", "reason"])
             failures.append(["PERFORMANCE_OUTPUT_INCOMPLETE", 6, 91, "calculated", None, "incomplete"])
             comparison = audit.create_sheet("Field Comparison")
             comparison.append(["source_sheet", "source_excel_row", "source_column", "source_header", "target_row", "target_col", "target_header", "old_value", "expected_value", "persisted_value"])
+            comparison.append(["Excavation Correlation", 5, None, None, 6, 19, "Feature Associations", None, None, None])
+            comparison.append(["Excavation Correlation", 5, 20, "INT/EXT", 6, 28, "ID/OD location", None, None, None])
             comparison.append(["Excavation Correlation", 5, 79, "Main RCA Error", 6, 84, "Main RCA Error", "UNK", "UNK", "UNK"])
             comparison.append(["Excavation Correlation", 5, None, None, 6, 83, "Main RCA Category", None, None, None])
             reviews = audit.create_sheet("Review Items")
@@ -88,12 +91,31 @@ class RepositoryTests(unittest.TestCase):
             filename, body = repository.job_findings_csv("0")
             rows = list(csv.DictReader(io.StringIO(body.decode("utf-8-sig"))))
             self.assertEqual(filename, "TEST_01A_migration_findings.csv")
-            self.assertEqual(rows[0]["Missing input aliases"], "AB")
-            self.assertEqual(rows[0]["Missing input names"], "ID/OD location")
+            self.assertEqual(rows[0]["Missing input aliases"], "S, AB")
+            self.assertEqual(rows[0]["Missing input names"], "Feature Associations; ID/OD location")
+            self.assertEqual(rows[0]["Original cell(s)"], "Excavation Correlation!row 5 (target S is derived; no one-to-one source column); Excavation Correlation!T5")
+            self.assertEqual(rows[0]["Original row"], "5")
+            self.assertEqual(rows[0]["Original column alias"], "— (target S derived); T")
+            self.assertEqual(rows[0]["Original column name"], "No one-to-one legacy column for Feature Associations; INT/EXT")
             rca = next(issue for issue in repository.job_detail("0")["issues"] if issue["issue_code"] == "MANUAL_RCA_REQUIRED")
             self.assertEqual(rca["source_column"], 79)
             self.assertEqual(rca["source_value"], "UNK")
             self.assertEqual(rca["required_inputs"]["CF"], "UNK")
+
+            xlsx_name, xlsx_body = repository.job_findings_xlsx("0")
+            self.assertEqual(xlsx_name, "TEST_01A_migration_findings.xlsx")
+            handoff = load_workbook(io.BytesIO(xlsx_body), data_only=True)
+            self.assertEqual(handoff.sheetnames, ["How to review", "File Summary", "Findings"])
+            findings = handoff["Findings"]
+            headers = {cell.value: cell.column for cell in findings[1]}
+            self.assertIn("target S is derived", findings.cell(2, headers["Original cell(s)"]).value)
+            self.assertEqual(findings.cell(2, headers["Finding code"]).fill.fgColor.rgb, "00FFC7CE")
+
+            emma_root = repository.build_emma_review_tree(root / "emma-review")
+            contract_folder = emma_root / "non-laserscan" / "failed" / "2023" / "TEST_01A"
+            self.assertTrue((contract_folder / "TEST_01A_migration_findings.xlsx").is_file())
+            self.assertTrue((contract_folder / "TEST_01A_migration_findings.csv").is_file())
+            self.assertTrue((emma_root / "DIGDB_migration_handoff.xlsx").is_file())
 
 
 if __name__ == "__main__":

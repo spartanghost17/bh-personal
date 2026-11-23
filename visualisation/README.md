@@ -32,7 +32,8 @@ output directory.
 
 - Blue: the cell selected by the reviewer.
 - Green: the cell on the other side linked by the audit trail.
-- Red: a validation or review finding.
+- Amber: a migrated fallback/review value, or an available rule input.
+- Red: a genuinely missing or invalid value.
 
 Clicking a migrated cell traces it to its original workbook cell. Clicking an
 original cell traces it forward. Selecting a failure in the right panel moves
@@ -51,11 +52,18 @@ the exact original RCA cell where one exists.
 ## File register and handoff exports
 
 The **File register** tab groups original files into Succeeded, Needs approval,
-Failed, and Skipped outcomes. Each audited file has a CSV download containing
-its affected rows, Excel column aliases, full column names, missing inputs,
-values, and reasons.
+Failed, and Skipped outcomes. Each audited file has a colour-coded Excel
+download and an unformatted CSV containing its affected rows, exact migrated
+cell, original row/cell evidence, Excel column aliases, full column names,
+missing inputs, values, and reasons.
 
 **Download Emma handoff** creates one Excel workbook with a colour-coded
 `File Summary` sheet and a filterable `Findings` sheet covering the complete
 migration run. The workbook is generated from the current master register and
 audit files when it is requested.
+
+After an Excel-mode notebook run, the same handoff is also assembled under
+`discovery_output/emma-review/<file-type>/<success|review-required|failed>/<year>/`.
+Every contract package contains the original workbook, migrated workbook when
+available, a styled findings workbook, and a CSV copy. Generated handoff files
+remain outside Git and can be rebuilt from the notebook.

@@ -11,6 +11,7 @@ async function request<T>(path: string): Promise<T> {
 
 export const api = {
   bulkFindingsXlsxUrl: '/api/exports/migration-findings.xlsx',
+  jobFindingsXlsxUrl: (jobId: string) => `/api/jobs/${encodeURIComponent(jobId)}/findings.xlsx`,
   jobFindingsCsvUrl: (jobId: string) => `/api/jobs/${encodeURIComponent(jobId)}/findings.csv`,
   summary: () => request<Summary>('/api/summary'),
   jobs: () => request<Job[]>('/api/jobs'),

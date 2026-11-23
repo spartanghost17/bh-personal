@@ -10,11 +10,13 @@ from __future__ import annotations
 import argparse
 import ast
 import csv
+import hashlib
 import io
 import json
 import mimetypes
 import os
 import re
+import shutil
 import threading
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -29,7 +31,8 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 from openpyxl import load_workbook
 from openpyxl import Workbook
-from openpyxl.styles import Font, PatternFill
+from openpyxl.styles import Alignment, Font, PatternFill
+from openpyxl.worksheet.table import Table, TableStyleInfo
 from openpyxl.utils import get_column_letter
 
 
@@ -73,9 +76,9 @@ PERFORMANCE_PREREQUISITES = {
 
 EXPORT_COLUMNS = [
     "Outcome", "Year", "Type", "Original file", "Contract", "Migration status",
-    "Finding type", "Finding code", "Migrated row", "Migrated column alias",
-    "Migrated column name", "Original sheet", "Original row", "Original column alias",
-    "Original column name", "Missing input aliases", "Missing input names",
+    "Finding type", "Finding code", "Migrated cell", "Migrated row", "Migrated column alias",
+    "Migrated column name", "Original cell(s)", "Original sheet", "Original row", "Original column alias",
+    "Original column name", "Original value(s)", "Missing input aliases", "Missing input names",
     "Required inputs and values", "Actual value", "Expected value", "Reason",
 ]
 
@@ -174,6 +177,19 @@ def outcome_category(status: Any) -> str:
     if value.startswith("SKIPPED"):
         return "Skipped"
     return "In progress"
+
+
+def emma_outcome_slug(status: Any) -> str | None:
+    return {
+        "Succeeded": "success",
+        "Needs approval": "review-required",
+        "Failed": "failed",
+    }.get(outcome_category(status))
+
+
+def source_type_slug(value: Any) -> str:
+    key = re.sub(r"[^a-z0-9]+", "-", str(value or "unclassified").casefold()).strip("-")
+    return key or "unclassified"
 
 
 def performance_related_columns(evidence: dict[str, Any]) -> list[int]:
@@ -450,6 +466,12 @@ class MigrationRepository:
                 for row in lineage_rows
                 if row.get("source_row") and row.get("target_row")
             }
+            comparison_rows = row_dicts(workbook["Field Comparison"]) if "Field Comparison" in workbook.sheetnames else []
+            comparisons_by_target: dict[tuple[int, int], list[dict[str, Any]]] = {}
+            for comparison in comparison_rows:
+                key = (int(comparison.get("target_row") or 0), int(comparison.get("target_col") or 0))
+                if key[0] and key[1]:
+                    comparisons_by_target.setdefault(key, []).append(comparison)
             performance_rows = row_dicts(workbook["Performance Evidence"]) if "Performance Evidence" in workbook.sheetnames else []
             performance_by_cell: dict[tuple[int, int], dict[str, Any]] = {}
             for evidence in performance_rows:
@@ -466,6 +488,58 @@ class MigrationRepository:
                 value = columns.get(column, {}).get("source_name")
                 return str(value) if value not in (None, "") else None
 
+            def add_source_evidence(row: dict[str, Any], mappings: list[dict[str, Any]]) -> None:
+                evidence: list[dict[str, Any]] = []
+                seen: set[tuple[str, int, int, int]] = set()
+                for mapping in mappings:
+                    sheet = str(mapping.get("source_sheet") or "")
+                    source_row = int(mapping.get("source_excel_row") or mapping.get("source_row") or 0)
+                    source_col = int(mapping.get("source_column") or 0)
+                    target_col = int(mapping.get("target_col") or 0)
+                    key = (sheet, source_row, source_col, target_col)
+                    if not sheet or not source_row or key in seen:
+                        continue
+                    seen.add(key)
+                    evidence.append(mapping)
+                if not evidence:
+                    return
+                row["Original cell(s)"] = "; ".join(
+                    (
+                        f"{item.get('source_sheet')}!{get_column_letter(int(item.get('source_column')))}{int(item.get('source_excel_row') or item.get('source_row'))}"
+                        if item.get("source_column")
+                        else f"{item.get('source_sheet')}!row {int(item.get('source_excel_row') or item.get('source_row'))} "
+                             f"(target {get_column_letter(int(item.get('target_col') or 0))} is derived; no one-to-one source column)"
+                    )
+                    for item in evidence
+                )
+                row["Original sheet"] = "; ".join(dict.fromkeys(str(item.get("source_sheet")) for item in evidence))
+                row["Original row"] = "; ".join(dict.fromkeys(str(int(item.get("source_excel_row") or item.get("source_row"))) for item in evidence))
+                row["Original column alias"] = "; ".join(
+                    dict.fromkeys(
+                        get_column_letter(int(item.get("source_column")))
+                        if item.get("source_column")
+                        else f"— (target {get_column_letter(int(item.get('target_col') or 0))} derived)"
+                        for item in evidence
+                    )
+                )
+                row["Original column name"] = "; ".join(
+                    dict.fromkeys(
+                        str(item.get("source_header"))
+                        if item.get("source_header")
+                        else f"No one-to-one legacy column for {item.get('target_header') or column_name(int(item.get('target_col') or 0))}"
+                        for item in evidence
+                    )
+                )
+                row["Original value(s)"] = "; ".join(
+                    (
+                        f"{get_column_letter(int(item.get('source_column')))} = "
+                        f"{export_cell(item.get('old_value')) if item.get('old_value') not in (None, '') else 'blank'}"
+                        if item.get("source_column")
+                        else f"Target {get_column_letter(int(item.get('target_col') or 0))} derived input = blank"
+                    )
+                    for item in evidence
+                )
+
             def base_row(kind: str, code: Any, target_row: int, target_col: int) -> dict[str, Any]:
                 return {
                     "Outcome": outcome_category(job.get("status")),
@@ -476,6 +550,7 @@ class MigrationRepository:
                     "Migration status": job.get("status"),
                     "Finding type": kind,
                     "Finding code": str(code or "REVIEW_REQUIRED"),
+                    "Migrated cell": f"Excavation Correlation!{get_column_letter(target_col)}{target_row}" if target_row and target_col else None,
                     "Migrated row": target_row or None,
                     "Migrated column alias": get_column_letter(target_col) if target_col else None,
                     "Migrated column name": column_name(target_col) if target_col else None,
@@ -483,6 +558,8 @@ class MigrationRepository:
                     "Original row": None,
                     "Original column alias": None,
                     "Original column name": source_name(target_col) if target_col else None,
+                    "Original cell(s)": None,
+                    "Original value(s)": None,
                     "Missing input aliases": None,
                     "Missing input names": None,
                     "Required inputs and values": None,
@@ -514,6 +591,14 @@ class MigrationRepository:
                             f"{get_column_letter(column)} — {column_name(column)} = {export_cell(inputs.get(get_column_letter(column))) if inputs.get(get_column_letter(column)) not in (None, '') else 'blank'}"
                             for column in related
                         )
+                        source_mappings = [
+                            mapping
+                            for column in missing
+                            for mapping in comparisons_by_target.get((target_row, column), [])
+                        ]
+                        add_source_evidence(row, source_mappings)
+                    else:
+                        add_source_evidence(row, comparisons_by_target.get((target_row, target_col), []))
                     results.append(row)
 
             if "Review Items" in workbook.sheetnames:
@@ -531,6 +616,18 @@ class MigrationRepository:
                     row["Original row"] = source_row or None
                     row["Original column alias"] = get_column_letter(source_col) if source_col else None
                     row["Original column name"] = source_name(target_col)
+                    if source_sheet and source_row and source_col:
+                        row["Original cell(s)"] = f"{source_sheet}!{get_column_letter(source_col)}{source_row}"
+                        value = issue.get("source_value")
+                        row["Original value(s)"] = (
+                            f"{get_column_letter(source_col)} = {export_cell(value) if value not in (None, '') else 'blank'}"
+                        )
+                    else:
+                        related_col = 84 if code in {
+                            "MANUAL_RCA_REQUIRED", "EXISTING_RCA_CATEGORY_FALLBACK",
+                            "RCA_MAPPING_REVIEW_REQUIRED", "RCA_PAIR_MISMATCH",
+                        } else target_col
+                        add_source_evidence(row, comparisons_by_target.get((target_row, related_col), []))
                     row["Actual value"] = export_cell(issue.get("source_value"))
                     row["Reason"] = str(issue.get("reason") or "")
                     required_inputs = issue.get("required_inputs")
@@ -550,20 +647,23 @@ class MigrationRepository:
     def job_findings_csv(self, job_id: str) -> tuple[str, bytes]:
         job = dict(self.job(job_id))
         rows = self.export_rows_for_job(job)
+        return self.findings_csv_for_job(job, rows, fallback=f"job_{job_id}")
+
+    def findings_csv_for_job(
+        self,
+        job: dict[str, Any],
+        rows: list[dict[str, Any]] | None = None,
+        fallback: str = "job",
+    ) -> tuple[str, bytes]:
+        rows = self.export_rows_for_job(job) if rows is None else rows
         output = io.StringIO(newline="")
         writer = csv.DictWriter(output, fieldnames=EXPORT_COLUMNS, extrasaction="ignore")
         writer.writeheader()
         writer.writerows(rows)
-        contract = safe_filename(job.get("contract_id") or job.get("source_file"), f"job_{job_id}")
+        contract = safe_filename(job.get("contract_id") or job.get("source_file"), fallback)
         return f"{contract}_migration_findings.csv", ("\ufeff" + output.getvalue()).encode("utf-8")
 
-    def bulk_findings_xlsx(self) -> tuple[str, bytes]:
-        jobs = [dict(job) for job in self.jobs()]
-        audit_jobs = [job for job in jobs if job.get("audit_exists")]
-        with ThreadPoolExecutor(max_workers=4) as executor:
-            findings_by_job = list(executor.map(self.export_rows_for_job, audit_jobs))
-        findings = [row for rows in findings_by_job for row in rows]
-
+    def _handoff_workbook(self, jobs: list[dict[str, Any]], findings: list[dict[str, Any]]) -> Workbook:
         workbook = Workbook()
         summary = workbook.active
         summary.title = "File Summary"
@@ -584,6 +684,27 @@ class MigrationRepository:
         for row in findings:
             findings_sheet.append([export_cell(row.get(column)) for column in EXPORT_COLUMNS])
 
+        guide = workbook.create_sheet("How to review", 0)
+        guide.append(["DIGDB migration handoff"])
+        guide.append(["Colour", "Meaning"])
+        guide.append(["Green", "Migration passed strict validation"])
+        guide.append(["Amber", "A migrated value or file needs business approval"])
+        guide.append(["Red", "Missing or invalid data needs attention"])
+        guide.append(["Blue", "Source/target cell coordinates for traceability"])
+        guide.append([])
+        guide.append(["How to use the Findings sheet"])
+        guide.append(["Filter by Original file, Finding code or Migrated row. Original cell(s) gives the exact legacy worksheet address; Missing input aliases lists the migrated prerequisites that prevented a result."])
+        guide.column_dimensions["A"].width = 24
+        guide.column_dimensions["B"].width = 110
+        guide["A1"].font = Font(bold=True, size=16, color="FFFFFF")
+        guide["A1"].fill = PatternFill("solid", fgColor="1F4E78")
+        guide["A2"].font = guide["B2"].font = Font(bold=True, color="FFFFFF")
+        guide["A2"].fill = guide["B2"].fill = PatternFill("solid", fgColor="1F4E78")
+        for row_number, color in ((3, "C6EFCE"), (4, "FFEB9C"), (5, "FFC7CE"), (6, "D9EAF7")):
+            guide.cell(row_number, 1).fill = PatternFill("solid", fgColor=color)
+        guide["A9"].alignment = Alignment(wrap_text=True, vertical="top")
+        guide.merge_cells("A9:B11")
+
         fills = {
             "Succeeded": PatternFill("solid", fgColor="C6EFCE"),
             "Needs approval": PatternFill("solid", fgColor="FFEB9C"),
@@ -600,13 +721,116 @@ class MigrationRepository:
                 outcome = sheet.cell(row_number, 1).value
                 if outcome in fills:
                     sheet.cell(row_number, 1).fill = fills[outcome]
+                if sheet.title == "Findings":
+                    headers = {cell.value: cell.column for cell in sheet[1]}
+                    finding_type = sheet.cell(row_number, headers["Finding type"]).value
+                    attention_fill = PatternFill("solid", fgColor="FFC7CE" if finding_type == "Validation" else "FFEB9C")
+                    for name in ("Finding type", "Finding code", "Reason"):
+                        sheet.cell(row_number, headers[name]).fill = attention_fill
+                    for name in ("Migrated cell", "Migrated row", "Migrated column alias", "Migrated column name"):
+                        sheet.cell(row_number, headers[name]).fill = PatternFill("solid", fgColor="D9EAF7")
+                    if sheet.cell(row_number, headers["Missing input aliases"]).value:
+                        for name in ("Original cell(s)", "Original row", "Original column alias", "Original column name", "Missing input aliases", "Missing input names"):
+                            sheet.cell(row_number, headers[name]).fill = PatternFill("solid", fgColor="FFC7CE")
+                    for name in ("Original cell(s)", "Required inputs and values", "Reason"):
+                        sheet.cell(row_number, headers[name]).alignment = Alignment(wrap_text=True, vertical="top")
             for column_number, header in enumerate(sheet[1], 1):
                 sample_values = [str(sheet.cell(row_number, column_number).value or "") for row_number in range(1, min(sheet.max_row, 200) + 1)]
                 sheet.column_dimensions[get_column_letter(column_number)].width = min(60, max(11, max(map(len, sample_values), default=len(str(header.value))) + 2))
 
+        for sheet, table_name in ((summary, "FileSummaryTable"), (findings_sheet, "FindingsTable")):
+            if sheet.max_row > 1:
+                table = Table(displayName=table_name, ref=sheet.dimensions)
+                table.tableStyleInfo = TableStyleInfo(name="TableStyleMedium2", showRowStripes=True, showFirstColumn=False, showLastColumn=False)
+                sheet.add_table(table)
+        return workbook
+
+    def _workbook_bytes(self, workbook: Workbook) -> bytes:
         output = io.BytesIO()
         workbook.save(output)
-        return "DIGDB_migration_handoff.xlsx", output.getvalue()
+        return output.getvalue()
+
+    def job_findings_xlsx(self, job_id: str) -> tuple[str, bytes]:
+        job = dict(self.job(job_id))
+        rows = self.export_rows_for_job(job)
+        contract = safe_filename(job.get("contract_id") or job.get("source_file"), f"job_{job_id}")
+        return f"{contract}_migration_findings.xlsx", self._workbook_bytes(self._handoff_workbook([job], rows))
+
+    def bulk_findings_xlsx(self) -> tuple[str, bytes]:
+        jobs = [dict(job) for job in self.jobs()]
+        audit_jobs = [job for job in jobs if job.get("audit_exists")]
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            findings_by_job = list(executor.map(self.export_rows_for_job, audit_jobs))
+        findings = [row for rows in findings_by_job for row in rows]
+        return "DIGDB_migration_handoff.xlsx", self._workbook_bytes(self._handoff_workbook(jobs, findings))
+
+    def build_emma_review_tree(self, destination: Path) -> Path:
+        destination = destination.resolve()
+        staging = destination.with_name(f".{destination.name}.building")
+        if staging.exists():
+            shutil.rmtree(staging)
+        staging.mkdir(parents=True)
+        jobs = [dict(job) for job in self.jobs()]
+        all_findings: list[dict[str, Any]] = []
+        package_counts = Counter(
+            (
+                source_type_slug(job.get("source_type")),
+                emma_outcome_slug(job.get("status")),
+                str(job.get("source_year") or "unknown-year"),
+                safe_filename(job.get("contract_id") or job.get("source_file"), "unknown-contract"),
+            )
+            for job in jobs
+            if emma_outcome_slug(job.get("status")) is not None
+        )
+        used_folders: Counter[tuple[str, str, str, str]] = Counter()
+        for job in jobs:
+            outcome = emma_outcome_slug(job.get("status"))
+            if outcome is None:
+                continue
+            contract = safe_filename(job.get("contract_id") or job.get("source_file"), "unknown-contract")
+            type_name = source_type_slug(job.get("source_type"))
+            year = str(job.get("source_year") or "unknown-year")
+            key = (type_name, outcome, year, contract)
+            folder_name = contract
+            if package_counts[key] > 1:
+                source_value = str(job.get("source_workbook") or "source")
+                source_stem = safe_filename(Path(source_value).stem, "source")[:18].rstrip("._-")
+                source_hash = hashlib.sha1(source_value.encode("utf-8")).hexdigest()[:7]
+                folder_name = f"{contract}__{source_stem}__{source_hash}"
+                duplicate_key = (type_name, outcome, year, folder_name)
+                used_folders[duplicate_key] += 1
+                if used_folders[duplicate_key] > 1:
+                    folder_name = f"{folder_name}__{used_folders[duplicate_key]}"
+            folder = staging / type_name / outcome / year / folder_name
+            folder.mkdir(parents=True, exist_ok=True)
+            source_path = safe_path(job.get("source_workbook"))
+            output_path = safe_path(job.get("output_workbook"))
+            if source_path and source_path.is_file():
+                source_name = f"original__{safe_filename(source_path.stem, 'source')[:44].rstrip('._-')}{source_path.suffix.lower()}"
+                shutil.copy2(source_path, folder / source_name)
+            if output_path and output_path.is_file():
+                output_name = f"migrated__{safe_filename(output_path.stem, 'migrated')[:44].rstrip('._-')}{output_path.suffix.lower()}"
+                shutil.copy2(output_path, folder / output_name)
+            rows = self.export_rows_for_job(job)
+            all_findings.extend(rows)
+            csv_name, csv_bytes = self.findings_csv_for_job(job, rows, fallback=contract)
+            (folder / csv_name).write_bytes(csv_bytes)
+            xlsx_name = f"{contract}_migration_findings.xlsx"
+            (folder / xlsx_name).write_bytes(self._workbook_bytes(self._handoff_workbook([job], rows)))
+        (staging / "DIGDB_migration_handoff.xlsx").write_bytes(
+            self._workbook_bytes(self._handoff_workbook(jobs, all_findings))
+        )
+        (staging / "README.txt").write_text(
+            "DIGDB Emma review package\n\n"
+            "Folders are organised as <file-type>/<success|review-required|failed>/<year>/<contract>.\n"
+            "Each contract folder contains the original workbook, migrated workbook when available, a styled findings workbook, and a CSV copy.\n"
+            "Open DIGDB_migration_handoff.xlsx for the complete filterable register.\n",
+            encoding="utf-8",
+        )
+        if destination.exists():
+            shutil.rmtree(destination)
+        staging.replace(destination)
+        return destination
 
     def grid(
         self,
@@ -726,6 +950,16 @@ class RequestHandler(BaseHTTPRequestHandler):
             if csv_match:
                 filename, body = REPOSITORY.job_findings_csv(unquote(csv_match.group(1)))
                 self.send_download(filename, body, "text/csv; charset=utf-8")
+                return
+
+            xlsx_match = re.fullmatch(r"/api/jobs/([^/]+)/findings\.xlsx", parsed.path)
+            if xlsx_match:
+                filename, body = REPOSITORY.job_findings_xlsx(unquote(xlsx_match.group(1)))
+                self.send_download(
+                    filename,
+                    body,
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                )
                 return
 
             detail_match = re.fullmatch(r"/api/jobs/([^/]+)", parsed.path)
