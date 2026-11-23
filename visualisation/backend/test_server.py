@@ -108,6 +108,8 @@ class RepositoryTests(unittest.TestCase):
             self.assertEqual(handoff.sheetnames, ["How to review", "File Summary", "Findings"])
             findings = handoff["Findings"]
             headers = {cell.value: cell.column for cell in findings[1]}
+            self.assertEqual(len(findings.tables), 0)
+            self.assertEqual(findings.auto_filter.ref, findings.dimensions)
             self.assertIn("target S is derived", findings.cell(2, headers["Original cell(s)"]).value)
             self.assertEqual(findings.cell(2, headers["Finding code"]).fill.fgColor.rgb, "00FFC7CE")
 

@@ -32,7 +32,6 @@ from urllib.parse import parse_qs, unquote, urlparse
 from openpyxl import load_workbook
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
-from openpyxl.worksheet.table import Table, TableStyleInfo
 from openpyxl.utils import get_column_letter
 
 
@@ -738,11 +737,6 @@ class MigrationRepository:
                 sample_values = [str(sheet.cell(row_number, column_number).value or "") for row_number in range(1, min(sheet.max_row, 200) + 1)]
                 sheet.column_dimensions[get_column_letter(column_number)].width = min(60, max(11, max(map(len, sample_values), default=len(str(header.value))) + 2))
 
-        for sheet, table_name in ((summary, "FileSummaryTable"), (findings_sheet, "FindingsTable")):
-            if sheet.max_row > 1:
-                table = Table(displayName=table_name, ref=sheet.dimensions)
-                table.tableStyleInfo = TableStyleInfo(name="TableStyleMedium2", showRowStripes=True, showFirstColumn=False, showLastColumn=False)
-                sheet.add_table(table)
         return workbook
 
     def _workbook_bytes(self, workbook: Workbook) -> bytes:
@@ -763,6 +757,36 @@ class MigrationRepository:
             findings_by_job = list(executor.map(self.export_rows_for_job, audit_jobs))
         findings = [row for rows in findings_by_job for row in rows]
         return "DIGDB_migration_handoff.xlsx", self._workbook_bytes(self._handoff_workbook(jobs, findings))
+
+    @staticmethod
+    def _deploy_emma_review_tree(staging: Path, destination: Path) -> None:
+        if not destination.exists():
+            staging.replace(destination)
+            return
+        for source in staging.rglob("*"):
+            relative = source.relative_to(staging)
+            target = destination / relative
+            if source.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if target.exists():
+                source_stat = source.stat()
+                target_stat = target.stat()
+                # copy2 preserves these attributes for packaged source/migrated
+                # workbooks. Do not touch an identical file that may be open in Excel.
+                if source_stat.st_size == target_stat.st_size and source_stat.st_mtime_ns == target_stat.st_mtime_ns:
+                    continue
+            temporary = target.with_name(f".{target.name}.updating")
+            try:
+                shutil.copy2(source, temporary)
+                temporary.replace(target)
+            except PermissionError as exc:
+                temporary.unlink(missing_ok=True)
+                raise PermissionError(
+                    f"Close the workbook before rebuilding Emma review: {target}"
+                ) from exc
+        shutil.rmtree(staging)
 
     def build_emma_review_tree(self, destination: Path) -> Path:
         destination = destination.resolve()
@@ -827,9 +851,7 @@ class MigrationRepository:
             "Open DIGDB_migration_handoff.xlsx for the complete filterable register.\n",
             encoding="utf-8",
         )
-        if destination.exists():
-            shutil.rmtree(destination)
-        staging.replace(destination)
+        self._deploy_emma_review_tree(staging, destination)
         return destination
 
     def grid(
