@@ -1,0 +1,475 @@
+"""Calculation-only processing for correlation workbooks already in a target schema.
+
+The source workbook is copied unchanged before Excel automation starts.  Historical
+target layouts are bound by semantic header occurrence, so optional columns do not
+shift calculations.  The worker never displays the template's blocking message box;
+it applies the same consistency gates and returns cell-level evidence to the notebook.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import subprocess
+import sys
+import time
+import unicodedata
+from pathlib import Path
+from typing import Any, Callable
+
+
+CALCULATED_COLUMNS = {25, 30, 31, 35, 49, 58, 63, 64, 65, 66, 67, 68, 80, 81, 82}
+PERFORMANCE_COLUMNS = {90, 91, 92, 93, 94, 95}
+
+
+def _clean(value: Any) -> str:
+    return re.sub(r"\s+", " ", str(value or "").replace("\n", " ").strip())
+
+
+def _key(value: Any) -> str:
+    text = unicodedata.normalize("NFKD", _clean(value))
+    text = "".join(character for character in text if not unicodedata.combining(character))
+    text = text.casefold().replace("&", " and ")
+    return re.sub(r"[^a-z0-9+]+", " ", text).strip()
+
+
+def build_target_column_map(headers: tuple | list, specs: list[dict]) -> dict[int, int]:
+    """Map current canonical columns to a historical target layout by occurrence.
+
+    Duplicate labels such as the two tolerance and two in/out columns are matched in
+    left-to-right order.  This is stable across the six supplied target generations.
+    """
+
+    occurrences: dict[str, list[int]] = {}
+    for column, header in enumerate(headers, 1):
+        if header not in (None, ""):
+            occurrences.setdefault(_key(header), []).append(column)
+    historical_aliases = {
+        "nominal wall thickness i": "nominal wall thickness",
+        "int ext i": "int ext",
+        "pod i": "pod",
+        "poi i": "poi",
+        "pos i": "pos",
+    }
+    used: dict[str, int] = {}
+    result: dict[int, int] = {}
+    for spec in sorted(specs, key=lambda item: item["target_col"]):
+        key = _key(spec["target_name"])
+        occurrence_key = key if occurrences.get(key) else historical_aliases.get(key, key)
+        position = used.get(occurrence_key, 0)
+        candidates = occurrences.get(occurrence_key, [])
+        if position < len(candidates):
+            result[int(spec["target_col"])] = candidates[position]
+            used[occurrence_key] = position + 1
+    return result
+
+
+def _atomic_json(path: Path, value: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(json.dumps(value, indent=2, default=str), encoding="utf-8")
+    temporary.replace(path)
+
+
+def _read_events(path: Path) -> list[dict]:
+    if not path.exists():
+        return []
+    result = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        try:
+            result.append(json.loads(line))
+        except json.JSONDecodeError:
+            pass
+    return result
+
+
+def _stop_private_worker(process: subprocess.Popen, events_path: Path) -> None:
+    """Stop only the Excel instance created by this worker, never the user's Excel."""
+    import psutil
+
+    for item in _read_events(events_path):
+        if item.get("stage") != "excel_started" or not item.get("excel_pid"):
+            continue
+        try:
+            excel_process = psutil.Process(int(item["excel_pid"]))
+            if (
+                excel_process.name().casefold() == "excel.exe"
+                and abs(excel_process.create_time() - float(item["excel_create_time"])) < 0.001
+            ):
+                excel_process.kill()
+        except (psutil.NoSuchProcess, psutil.AccessDenied, ValueError):
+            pass
+    if process.poll() is None:
+        process.kill()
+    process.wait(timeout=10)
+
+
+def run_target_schema_calculation(
+    *,
+    source: Path,
+    output: Path,
+    sheet: str,
+    row_numbers: list[int],
+    column_map: dict[int, int],
+    headers: tuple | list,
+    template: Path,
+    work_dir: Path,
+    timeout_seconds: int,
+    performance_callback: Callable[[dict[int, list], int], tuple[list[dict], list[dict], float | None]],
+) -> dict:
+    """Copy and recalculate one existing target-schema worksheet in a private Excel process."""
+
+    output.parent.mkdir(parents=True, exist_ok=True)
+    work_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(source, output)
+    matrix_path = work_dir / "target_matrix.json"
+    performance_path = work_dir / "target_performance.json"
+    result_path = work_dir / "target_result.json"
+    events_path = work_dir / "target_events.jsonl"
+    for path in (matrix_path, performance_path, result_path, events_path):
+        path.unlink(missing_ok=True)
+    job = {
+        "output": str(output.resolve()),
+        "sheet": sheet,
+        "rows": row_numbers,
+        "column_map": {str(key): value for key, value in column_map.items()},
+        "headers": list(headers),
+        "template": str(template.resolve()),
+        "matrix": str(matrix_path.resolve()),
+        "performance": str(performance_path.resolve()),
+        "result": str(result_path.resolve()),
+        "events": str(events_path.resolve()),
+    }
+    job_path = work_dir / "target_job.json"
+    _atomic_json(job_path, job)
+    process = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--worker", str(job_path)])
+    started = time.perf_counter()
+    performance_evidence: list[dict] = []
+    certainty = None
+    while process.poll() is None:
+        if time.perf_counter() - started > timeout_seconds:
+            _stop_private_worker(process, events_path)
+            raise TimeoutError(f"Target-schema Excel calculation exceeded {timeout_seconds}s")
+        if matrix_path.exists() and not performance_path.exists():
+            payload = json.loads(matrix_path.read_text(encoding="utf-8"))
+            dense = {6 + index: values for index, values in enumerate(payload["canonical_rows"])}
+            writes, performance_evidence, certainty = performance_callback(dense, len(dense))
+            translated = []
+            for item in writes:
+                canonical_column = int(item["target_col"])
+                native_column = column_map.get(canonical_column)
+                if native_column is None:
+                    continue
+                translated.append(
+                    {
+                        **item,
+                        "target_row": row_numbers[int(item["target_row"]) - 6],
+                        "target_col": native_column,
+                        "canonical_col": canonical_column,
+                    }
+                )
+            for item in performance_evidence:
+                dense_row = int(item["target_excel_row"])
+                item["target_excel_row"] = row_numbers[dense_row - 6]
+            _atomic_json(performance_path, translated)
+        time.sleep(0.05)
+    if process.returncode != 0 or not result_path.exists():
+        detail = events_path.read_text(encoding="utf-8") if events_path.exists() else "no worker log"
+        _stop_private_worker(process, events_path)
+        raise RuntimeError(f"Target-schema Excel worker failed ({process.returncode}): {detail[-4000:]}")
+    result = json.loads(result_path.read_text(encoding="utf-8"))
+    result["performance"] = performance_evidence
+    result["certainty"] = certainty
+    result["elapsed_seconds"] = time.perf_counter() - started
+    return result
+
+
+def _worker(job_path: Path) -> None:  # pragma: no cover - exercised with desktop Excel
+    import traceback
+
+    import pythoncom
+    import psutil
+    import win32com.client
+    import win32process
+
+    job = json.loads(job_path.read_text(encoding="utf-8"))
+    events = Path(job["events"])
+    started = time.perf_counter()
+
+    def event(stage: str, **extra: Any) -> None:
+        with events.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps({"stage": stage, "elapsed_seconds": time.perf_counter() - started, **extra}, default=str) + "\n")
+
+    def number(value: Any) -> float | None:
+        if isinstance(value, bool) or value in (None, ""):
+            return None
+        try:
+            result = float(value)
+        except (TypeError, ValueError):
+            return None
+        return result if result == result and abs(result) != float("inf") else None
+
+    column_map = {int(key): int(value) for key, value in job["column_map"].items()}
+    rows = [int(value) for value in job["rows"]]
+    headers = job["headers"]
+    status_column = 1 if headers and headers[0] in (None, "") else None
+    excel = book = provider = None
+    pythoncom.CoInitialize()
+    try:
+        event("com_startup")
+        excel = win32com.client.DispatchEx("Excel.Application")
+        _, excel_pid = win32process.GetWindowThreadProcessId(excel.Hwnd)
+        event("excel_started", excel_pid=excel_pid, excel_create_time=psutil.Process(excel_pid).create_time())
+        excel.Visible = False
+        excel.DisplayAlerts = False
+        excel.ScreenUpdating = False
+        excel.EnableEvents = True
+        excel.AutomationSecurity = 1
+        book = excel.Workbooks.Open(job["output"], UpdateLinks=0, ReadOnly=False, IgnoreReadOnlyRecommended=True)
+        ws = book.Worksheets(job["sheet"])
+        excel.Calculation = -4135
+
+        def get(row: int, canonical_column: int) -> Any:
+            native = column_map.get(canonical_column)
+            return None if native is None else ws.Cells(row, native).Value2
+
+        def put(row: int, canonical_column: int, value: Any) -> bool:
+            native = column_map.get(canonical_column)
+            if native is None:
+                return False
+            ws.Cells(row, native).Value2 = value
+            return True
+
+        def orientation(value: Any) -> int | None:
+            if value in (None, ""):
+                return None
+            if isinstance(value, (int, float)):
+                total_minutes = round((float(value) % 1) * 24 * 60)
+            else:
+                match = re.search(r"(\d{1,2})\s*:\s*(\d{1,2})", str(value))
+                if not match:
+                    return None
+                total_minutes = int(match.group(1)) * 60 + int(match.group(2)) + 1
+            degrees = int((total_minutes // 60) * 30 + (total_minutes % 60) / 2)
+            return degrees - 360 if degrees > 360 else degrees
+
+        def pof(length: Any, width: Any, thickness: Any, unit_cell: Any) -> str | None:
+            length_value, width_value, thickness_value = number(length), number(width), number(thickness)
+            if length_value is None or width_value is None or thickness_value is None or length_value <= 0 or width_value <= 0:
+                return None
+            conversion = 25.4 if "(in)" in str(unit_cell or "").casefold() else 1.0
+            a = max(thickness_value * conversion, 10.0)
+            length_value *= conversion
+            width_value *= conversion
+            if width_value >= 3 * a and length_value >= 3 * a:
+                return "GC"
+            if a <= width_value < 6 * a and a <= length_value < 6 * a and 0.5 < length_value / width_value < 2:
+                return "PT"
+            if a <= width_value < 3 * a and length_value / width_value >= 2:
+                return "AG"
+            if a <= length_value < 3 * a and length_value / width_value <= 0.5:
+                return "CG"
+            if 0 <= width_value < a and 0 <= length_value < a:
+                return "PH"
+            if 0 < width_value < a and length_value >= a:
+                return "AS"
+            if width_value >= a and 0 < length_value < a:
+                return "CS"
+            return None
+
+        calculation_findings: list[dict] = []
+
+        def missing(row: int, output_column: int, required: list[int], reason: str) -> None:
+            absent = [column for column in required if get(row, column) in (None, "")]
+            if absent:
+                calculation_findings.append(
+                    {
+                        "issue_code": "CALCULATION_INPUT_MISSING",
+                        "target_row": row,
+                        "canonical_col": output_column,
+                        "target_col": column_map.get(output_column),
+                        "missing_canonical_columns": absent,
+                        "missing_native_columns": [column_map.get(column) for column in absent],
+                        "reason": reason,
+                    }
+                )
+
+        valid_pof = {"GC", "PT", "AG", "CG", "PH", "AS", "CS"}
+        event("native_calculations_start", rows=len(rows))
+        for row in rows:
+            nde_orientation = orientation(get(row, 24))
+            if nde_orientation is not None:
+                put(row, 25, nde_orientation)
+            ili_orientation = orientation(get(row, 48))
+            if ili_orientation is not None:
+                put(row, 49, ili_orientation)
+            raw_depth = number(get(row, 29))
+            nwt, awt = number(get(row, 50)), number(get(row, 26))
+            if raw_depth is not None and nwt not in (None, 0):
+                put(row, 30, round(raw_depth / nwt * 100, 1))
+            if raw_depth is not None and awt not in (None, 0):
+                put(row, 31, round(raw_depth / awt * 100, 1))
+            if "metal loss" in str(get(row, 18) or "").casefold():
+                nde_pof = pof(get(row, 36), get(row, 37), get(row, 26), ws.Cells(5, column_map.get(36, 1)).Value2)
+                if nde_pof:
+                    put(row, 35, nde_pof)
+                elif get(row, 35) not in valid_pof:
+                    missing(row, 35, [36, 37, 26], "NDE Peak POF needs positive NDE peak length, width and actual wall thickness")
+            if "metal loss" in str(get(row, 41) or "").casefold():
+                ili_pof = pof(get(row, 59), get(row, 60), get(row, 50), ws.Cells(5, column_map.get(59, 1)).Value2)
+                if ili_pof:
+                    put(row, 58, ili_pof)
+                elif get(row, 58) not in valid_pof:
+                    missing(row, 58, [59, 60, 50], "ILI Peak POF needs positive ILI peak length, width and nominal wall thickness")
+            for output_column, reported_column, field_column in ((63, 54, 30), (64, 54, 31), (80, 73, 31)):
+                reported, field = number(get(row, reported_column)), number(get(row, field_column))
+                if reported is not None and field is not None:
+                    put(row, output_column, reported - field)
+        event("native_calculations_complete")
+
+        provider_name = book.Name
+        if not book.HasVBProject:
+            provider = excel.Workbooks.Open(job["template"], UpdateLinks=0, ReadOnly=True)
+            provider_name = provider.Name
+        spec_cache: dict[tuple, tuple[float, float] | None] = {}
+        event("findspec_start", provider=provider_name)
+        for row in rows:
+            feature, technology, category, specification = get(row, 18), get(row, 8), get(row, 35), get(row, 52)
+            field, diameter = number(get(row, 31)), number(get(row, 10))
+            supported = feature in ("Metal Loss", "Seam Weld Metal Loss", "Metal Loss Box", "Dent", "Ovality", "Deformation")
+            if field is None or diameter is None or not supported:
+                continue
+            kind = "Deformation" if feature in ("Dent", "Ovality", "Deformation") else "Metal Loss"
+            if kind == "Metal Loss" and (category not in valid_pof or not specification):
+                missing(row, 65, [35, 52, 31, 10], "Tolerance needs POF category, Spec Type, reassessed NDE depth and pipeline diameter")
+                continue
+            for confidence, tolerance_column, initial_column, reassessed_column in ((0.9, 65, 66, 81), (0.8, 67, 68, 82)):
+                arguments = (
+                    str(feature), kind, str(category or ""), float(field), str(specification or ""), confidence,
+                    bool(get(row, 22)), int(diameter), str(technology or ""),
+                )
+                if arguments not in spec_cache:
+                    try:
+                        bounds = excel.Run("'" + provider_name.replace("'", "''") + "'!FindSpec", *arguments)
+                        flat: list[Any] = []
+
+                        def flatten(value: Any) -> None:
+                            if isinstance(value, (tuple, list)):
+                                for child in value:
+                                    flatten(child)
+                            else:
+                                flat.append(value)
+
+                        flatten(bounds)
+                        if len(flat) != 2 or any(number(value) is None for value in flat) or flat == [0, 0]:
+                            raise ValueError("FindSpec returned no usable tolerance")
+                        spec_cache[arguments] = (abs(float(flat[0])), abs(float(flat[1])))
+                    except Exception as exc:
+                        spec_cache[arguments] = None
+                        event("findspec_failed", row=row, confidence=confidence, error=str(exc))
+                bounds = spec_cache[arguments]
+                if bounds is None:
+                    calculation_findings.append(
+                        {
+                            "issue_code": "FINDSPEC_NO_MATCH",
+                            "target_row": row,
+                            "canonical_col": tolerance_column,
+                            "target_col": column_map.get(tolerance_column),
+                            "reason": f"FindSpec found no {confidence:.0%} specification for the row inputs",
+                        }
+                    )
+                    continue
+                low, high = bounds
+                put(row, tolerance_column, f"-{low:.1f} / +{high:.1f}")
+                for output_column, depth_column in ((initial_column, 54), (reassessed_column, 73)):
+                    depth = number(get(row, depth_column))
+                    if depth is not None:
+                        put(row, output_column, int(field - low <= depth <= field + high))
+                    else:
+                        missing(row, output_column, [depth_column], "In/Out result needs the corresponding ILI peak depth")
+        event("findspec_complete", unique_queries=len(spec_cache))
+
+        canonical_rows = [[get(row, column) for column in range(1, 96)] for row in rows]
+        Path(job["matrix"]).write_text(json.dumps({"canonical_rows": canonical_rows}, default=str), encoding="utf-8")
+        event("await_performance")
+        performance_path = Path(job["performance"])
+        while not performance_path.exists():
+            time.sleep(0.05)
+        performance_writes = json.loads(performance_path.read_text(encoding="utf-8"))
+        for item in performance_writes:
+            ws.Cells(int(item["target_row"]), int(item["target_col"])).Value2 = item["value"]
+        event("performance_written", count=len(performance_writes))
+
+        consistency_issues: list[dict] = []
+
+        def issue(row: int, canonical_column: int, reason: str) -> None:
+            native = column_map.get(canonical_column)
+            if native is None:
+                return
+            ws.Cells(row, native).Interior.Color = 42495  # RGB(255, 165, 0)
+            consistency_issues.append(
+                {
+                    "issue_code": "TEMPLATE_CONSISTENCY_FAILURE",
+                    "target_row": row,
+                    "target_col": native,
+                    "canonical_col": canonical_column,
+                    "source_row": row,
+                    "source_column": native,
+                    "reason": reason,
+                }
+            )
+
+        allowed = {-1, 0, 1}
+        for row in rows:
+            depths = [number(get(row, column)) for column in (30, 31, 54)]
+            if all(value is None for value in depths):
+                for column in (30, 31, 54):
+                    issue(row, column, "At least one initial/reassessed NDE depth or ILI reported depth is required")
+            for column, value in zip((30, 31, 54), depths):
+                if value is not None and not 0 <= value <= 100:
+                    issue(row, column, "Depth must be between 0 and 100 percent")
+            for column, label in ((73, "ILI Final Peak Depth"), (74, "Peak LENGTH Reassessed"), (75, "Peak WIDTH Reassessed")):
+                value = number(get(row, column))
+                if value is None or value <= 0:
+                    issue(row, column, f"{label} must be a positive value; copy the reported value when unchanged")
+            for column, label in zip(range(90, 96), ("POD (I)", "POI (I)", "POS (I)", "POD", "POI", "POS")):
+                value = number(get(row, column))
+                if value is None or value not in allowed:
+                    issue(row, column, f"{label} must be populated with -1, 0 or 1")
+            if any(number(get(row, column)) == 0 for column in (90, 91, 92)):
+                if get(row, 83) in (None, ""):
+                    issue(row, 83, "Main RCA Category is required when an initial POD, POI or POS result is 0")
+                if get(row, 84) in (None, ""):
+                    issue(row, 84, "Main RCA Error is required when an initial POD, POI or POS result is 0")
+            if status_column:
+                ws.Cells(row, status_column).Value2 = "check" if any(item["target_row"] == row for item in consistency_issues) else ""
+        if status_column:
+            ws.Cells(5, status_column).Value2 = "fail" if consistency_issues else "pass: automated calculation review"
+            ws.Cells(5, status_column).Interior.Color = 42495 if consistency_issues else 5296274
+        excel.Calculate()
+        book.Save()
+        final_rows = [[get(row, column) for column in range(1, 96)] for row in rows]
+        result = {
+            "events": [json.loads(line) for line in events.read_text(encoding="utf-8").splitlines() if line.strip()],
+            "calculation_findings": calculation_findings,
+            "consistency_issues": consistency_issues,
+            "canonical_rows": final_rows,
+        }
+        _atomic_json(Path(job["result"]), result)
+        event("saved", consistency_issues=len(consistency_issues), calculation_findings=len(calculation_findings))
+    except Exception as exc:
+        event("error", error_type=type(exc).__name__, error=str(exc), traceback=traceback.format_exc())
+        raise
+    finally:
+        if provider is not None:
+            provider.Close(SaveChanges=False)
+        if book is not None:
+            book.Close(SaveChanges=False)
+        if excel is not None:
+            excel.Quit()
+        pythoncom.CoUninitialize()
+
+
+if __name__ == "__main__" and len(sys.argv) == 3 and sys.argv[1] == "--worker":
+    _worker(Path(sys.argv[2]))

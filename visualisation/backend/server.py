@@ -222,6 +222,15 @@ def safe_filename(value: Any, fallback: str) -> str:
     return cleaned[:120] or fallback
 
 
+def compact_filename(value: Any, fallback: str, limit: int = 36) -> str:
+    """Return a readable, collision-resistant component that stays Windows-safe."""
+    cleaned = safe_filename(value, fallback)
+    if len(cleaned) <= limit:
+        return cleaned
+    digest = hashlib.sha1(cleaned.encode("utf-8")).hexdigest()[:7]
+    return f"{cleaned[:limit-9].rstrip('._-')}__{digest}"
+
+
 def workbook_sheet_names(path: Path | None) -> list[str]:
     if path is None or not path.is_file():
         return []
@@ -801,7 +810,7 @@ class MigrationRepository:
                 source_type_slug(job.get("source_type")),
                 emma_outcome_slug(job.get("status")),
                 str(job.get("source_year") or "unknown-year"),
-                safe_filename(job.get("contract_id") or job.get("source_file"), "unknown-contract"),
+                compact_filename(job.get("contract_id") or job.get("source_file"), "unknown-contract"),
             )
             for job in jobs
             if emma_outcome_slug(job.get("status")) is not None
@@ -811,7 +820,7 @@ class MigrationRepository:
             outcome = emma_outcome_slug(job.get("status"))
             if outcome is None:
                 continue
-            contract = safe_filename(job.get("contract_id") or job.get("source_file"), "unknown-contract")
+            contract = compact_filename(job.get("contract_id") or job.get("source_file"), "unknown-contract")
             type_name = source_type_slug(job.get("source_type"))
             year = str(job.get("source_year") or "unknown-year")
             key = (type_name, outcome, year, contract)
@@ -837,8 +846,8 @@ class MigrationRepository:
                 shutil.copy2(output_path, folder / output_name)
             rows = self.export_rows_for_job(job)
             all_findings.extend(rows)
-            csv_name, csv_bytes = self.findings_csv_for_job(job, rows, fallback=contract)
-            (folder / csv_name).write_bytes(csv_bytes)
+            _, csv_bytes = self.findings_csv_for_job(job, rows, fallback=contract)
+            (folder / f"{contract}_migration_findings.csv").write_bytes(csv_bytes)
             xlsx_name = f"{contract}_migration_findings.xlsx"
             (folder / xlsx_name).write_bytes(self._workbook_bytes(self._handoff_workbook([job], rows)))
         (staging / "DIGDB_migration_handoff.xlsx").write_bytes(

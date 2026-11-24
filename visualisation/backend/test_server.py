@@ -6,7 +6,7 @@ from pathlib import Path
 
 from openpyxl import Workbook, load_workbook
 
-from backend.server import MigrationRepository, outcome_category, parse_json_cell, row_dicts, source_identity
+from backend.server import MigrationRepository, compact_filename, outcome_category, parse_json_cell, row_dicts, source_identity
 
 
 class RepositoryTests(unittest.TestCase):
@@ -28,6 +28,13 @@ class RepositoryTests(unittest.TestCase):
         self.assertEqual(identity["source_year"], "2023")
         self.assertEqual(identity["source_type"], "Non-LaserScan")
         self.assertEqual(identity["source_file"], "example.xlsm")
+
+    def test_compact_filename_is_readable_bounded_and_collision_resistant(self) -> None:
+        first = compact_filename("453821_CRC_corr_mfl Stage 1 Updated with HydroForm (8 contracts)", "job")
+        second = compact_filename("453821_CRC_corr_mfl Stage 1 Updated with HydroForm (9 contracts)", "job")
+        self.assertLessEqual(len(first), 36)
+        self.assertTrue(first.startswith("453821_CRC"))
+        self.assertNotEqual(first, second)
 
     def test_outcome_category_is_human_readable(self) -> None:
         self.assertEqual(outcome_category("PASSED"), "Succeeded")

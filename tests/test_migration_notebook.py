@@ -15,6 +15,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from openpyxl import Workbook, load_workbook
+from digdb.target_schema import build_target_column_map
 
 ROOT = Path(__file__).resolve().parents[1]
 NOTEBOOK = ROOT / 'src/notebook/digdb_discovery_cleansing_and_migration_sizing_v5_85-full-migration.ipynb'
@@ -189,6 +190,37 @@ class MigrationRegressionTests(unittest.TestCase):
         stage = self.ns['extract_source'](self.ns['TEMPLATE_PATH'], self.authorities)
         self.assertEqual(stage['contracts'], {})
         self.assertEqual(stage['skipped'], ['Excavation Correlation'])
+        self.assertEqual(len(stage['target_sheets']), 1)
+        target = stage['target_sheets'][0]
+        self.assertEqual(target['bindings'][90], 90)
+        self.assertEqual(target['bindings'][95], 95)
+
+    def test_historical_target_headers_bind_initial_and_reassessed_by_occurrence(self):
+        specs = [
+            {'target_col': 50, 'target_name': 'Nominal Wall Thickness (I)'},
+            {'target_col': 51, 'target_name': 'INT/EXT (I)'},
+            {'target_col': 69, 'target_name': 'Nominal Wall Thickness'},
+            {'target_col': 70, 'target_name': 'INT/EXT'},
+            {'target_col': 90, 'target_name': 'POD (I)'},
+            {'target_col': 91, 'target_name': 'POI (I)'},
+            {'target_col': 92, 'target_name': 'POS (I)'},
+            {'target_col': 93, 'target_name': 'POD'},
+            {'target_col': 94, 'target_name': 'POI'},
+            {'target_col': 95, 'target_name': 'POS'},
+        ]
+        headers = ['Nominal Wall Thickness', 'INT/EXT', 'Nominal Wall Thickness', 'INT/EXT',
+                   'POD', 'POI', 'POS', 'POD', 'POI', 'POS']
+        bindings = build_target_column_map(headers, specs)
+        self.assertEqual(bindings, {50: 1, 51: 2, 69: 3, 70: 4,
+                                    90: 5, 91: 6, 92: 7, 93: 8, 94: 9, 95: 10})
+
+    def test_findspec_display_matches_template_one_decimal_precision(self):
+        worker_source = (ROOT / 'src/digdb/target_schema.py').read_text(encoding='utf-8')
+        self.assertIn('f"-{low:.1f} / +{high:.1f}"', worker_source)
+        self.assertNotIn('f"-{low:.4f} / +{high:.4f}"', worker_source)
+        notebook_source = NOTEBOOK.read_text(encoding='utf-8')
+        self.assertIn("f'-{low:.1f} / +{high:.1f}'", notebook_source)
+        self.assertNotIn("f'-{low:.4f} / +{high:.4f}'", notebook_source)
 
     def test_header_ambiguity_fails_instead_of_choosing_first(self):
         record = self.stage['contracts']['452055_26B'][0]
