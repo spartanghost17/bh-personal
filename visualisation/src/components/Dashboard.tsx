@@ -1,4 +1,3 @@
-import { useState } from 'react'
 import {
   Alert,
   Box,
@@ -23,6 +22,8 @@ const STATUS_COLORS: Record<string, string> = {
 }
 
 interface DashboardProps {
+  view: 'overview' | 'files'
+  onViewChange: (view: 'overview' | 'files') => void
   summary: Summary
   jobs: Job[]
   onInspect: (job: Job) => void
@@ -40,8 +41,7 @@ function MetricCard({ label, value, note }: { label: string; value: string | num
   )
 }
 
-export default function Dashboard({ summary, jobs, onInspect }: DashboardProps) {
-  const [view, setView] = useState<'overview' | 'files'>('overview')
+export default function Dashboard({ summary, jobs, onInspect, view, onViewChange }: DashboardProps) {
   const statuses = Object.entries(summary.statusCounts).map(([name, value]) => ({ name, value }))
   const failures = Object.entries(summary.failureCounts)
     .filter(([name]) => name !== 'None')
@@ -73,7 +73,7 @@ export default function Dashboard({ summary, jobs, onInspect }: DashboardProps) 
         </Alert>
       )}
 
-      <Tabs value={view} onChange={(_event, value: 'overview' | 'files') => setView(value)} className="dashboard-tabs">
+      <Tabs value={view} onChange={(_event, value: 'overview' | 'files') => onViewChange(value)} className="dashboard-tabs">
         <Tab value="overview" label="Progress overview" />
         <Tab value="files" label={`File register · ${jobs.length}`} />
       </Tabs>

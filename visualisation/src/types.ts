@@ -14,6 +14,7 @@ export interface Job {
   status?: string
   failure_stage?: string
   failure_code?: string
+  primary_cause?: string
   error?: string
   source_rows_rejected?: number
   output_rows?: number

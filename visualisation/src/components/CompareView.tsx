@@ -907,7 +907,7 @@ function IssueInspector({ issue, mapping, mappings, sourceCell, targetCell }: {
             <Stack direction={{ xs: 'column', lg: 'row' }} gap={1.5} alignItems={{ lg: 'center' }}>
               <Box className="value-block">
                 <Typography variant="caption" color="text.secondary">Original value</Typography>
-                <Typography variant="body2" fontWeight={700}>{displayValue(mapping.oldValue)}</Typography>
+                <Typography variant="body2" fontWeight={700}>{displayValue(linkedSourceMapping?.oldValue ?? issue.source_value ?? mapping.oldValue)}</Typography>
               </Box>
               <ArrowForwardIcon color="action" />
               <Box className="value-block">

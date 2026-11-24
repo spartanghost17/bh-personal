@@ -58,7 +58,9 @@ The **File register** tab groups original files into Succeeded, Needs approval,
 Failed, and Skipped outcomes. Each audited file has a colour-coded Excel
 download and an unformatted CSV containing its affected rows, exact migrated
 cell, original row/cell evidence, Excel column aliases, full column names,
-missing inputs, values, and reasons.
+missing inputs, their original cell references, values, and reasons. The file
+register and contract register can be filtered by primary cause, and returning
+from a workbook retains the selected dashboard tab and filters.
 
 **Download Emma handoff** creates one Excel workbook with a colour-coded
 `File Summary` sheet and a filterable `Findings` sheet covering the complete

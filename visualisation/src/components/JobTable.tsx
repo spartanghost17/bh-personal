@@ -30,16 +30,18 @@ const chipColor = (status?: string): 'success' | 'warning' | 'error' | 'default'
 export default function JobTable({ jobs, onInspect }: { jobs: Job[]; onInspect: (job: Job) => void }) {
   const [search, setSearch] = useState('')
   const [status, setStatus] = useState('ALL')
+  const [cause, setCause] = useState('ALL')
+  const causes = useMemo(() => [...new Set(jobs.map((job) => job.primary_cause ?? job.failure_code).filter((value): value is string => Boolean(value)))].sort(), [jobs])
   const statusOptions = useMemo(() => [...new Set(jobs.map((job) => job.status).filter(Boolean))].sort(), [jobs])
   const filtered = useMemo(() => {
     const needle = search.trim().toLowerCase()
     return jobs.filter((job) => {
       const matchesStatus = status === 'ALL' || job.status === status
-      const matchesSearch = !needle || [job.contract_id, job.source_workbook, job.failure_code, job.error]
+      const matchesSearch = !needle || [job.contract_id, job.source_workbook, job.primary_cause, job.failure_code, job.error]
         .some((value) => String(value ?? '').toLowerCase().includes(needle))
-      return matchesStatus && matchesSearch
+      return matchesStatus && matchesSearch && (cause === 'ALL' || (job.primary_cause ?? job.failure_code) === cause)
     })
-  }, [jobs, search, status])
+  }, [jobs, search, status, cause])
 
   return (
     <Card>
@@ -61,6 +63,10 @@ export default function JobTable({ jobs, onInspect }: { jobs: Job[]; onInspect: 
             <TextField select size="small" label="Status" value={status} onChange={(event) => setStatus(event.target.value)} sx={{ minWidth: 190 }}>
               <MenuItem value="ALL">All statuses</MenuItem>
               {statusOptions.map((option) => <MenuItem key={option} value={option}>{option?.replaceAll('_', ' ')}</MenuItem>)}
+            </TextField>
+            <TextField select size="small" label="Primary cause" value={cause} onChange={(event) => setCause(event.target.value)} sx={{ minWidth: 220 }}>
+              <MenuItem value="ALL">All causes</MenuItem>
+              {causes.map((item) => <MenuItem key={item} value={item}>{item.replaceAll('_', ' ')}</MenuItem>)}
             </TextField>
           </Stack>
         </Stack>
@@ -87,7 +93,7 @@ export default function JobTable({ jobs, onInspect }: { jobs: Job[]; onInspect: 
                   </TableCell>
                   <TableCell><Chip size="small" color={chipColor(job.status)} label={job.status?.replaceAll('_', ' ') ?? 'RUNNING'} /></TableCell>
                   <TableCell>{job.output_rows ?? '—'} / {job.source_rows ?? '—'}</TableCell>
-                  <TableCell>{job.failure_code?.replaceAll('_', ' ') ?? '—'}</TableCell>
+                  <TableCell>{(job.primary_cause ?? job.failure_code)?.replaceAll('_', ' ') ?? '—'}</TableCell>
                   <TableCell>{job.review_count ?? 0}</TableCell>
                   <TableCell align="right">
                     <Button size="small" startIcon={<VisibilityOutlinedIcon />} onClick={() => onInspect(job)} disabled={!job.audit_exists && !job.source_exists}>

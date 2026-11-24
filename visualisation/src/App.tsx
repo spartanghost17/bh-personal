@@ -29,6 +29,7 @@ export default function App() {
   const [summary, setSummary] = useState<Summary>()
   const [jobs, setJobs] = useState<Job[]>([])
   const [selectedJob, setSelectedJob] = useState<Job>()
+  const [dashboardView, setDashboardView] = useState<'overview' | 'files'>('overview')
   const [error, setError] = useState('')
 
   const theme = useMemo(() => createTheme({
@@ -94,7 +95,7 @@ export default function App() {
       <Container maxWidth={false} sx={{ py: 2.5, px: { xs: 1.5, md: 3 } }}>
         {error && <Alert severity="error" sx={{ mb: 2 }}>{error}. Start the API with <code>npm run api</code>.</Alert>}
         {!summary && !error && <Stack alignItems="center" py={12} gap={2}><CircularProgress /><Typography color="text.secondary">Reading the migration register…</Typography></Stack>}
-        {summary && !selectedJob && <Dashboard summary={summary} jobs={jobs} onInspect={inspectJob} />}
+        {summary && <Box sx={{ display: selectedJob ? 'none' : undefined }}><Dashboard summary={summary} jobs={jobs} onInspect={inspectJob} view={dashboardView} onViewChange={setDashboardView} /></Box>}
         {selectedJob && <CompareView job={selectedJob} onBack={showDashboard} darkMode={mode === 'dark'} />}
       </Container>
     </ThemeProvider>

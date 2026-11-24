@@ -8,6 +8,7 @@ import {
   Chip,
   CircularProgress,
   InputAdornment,
+  MenuItem,
   Stack,
   Tab,
   Table,
@@ -48,6 +49,8 @@ const outcomeColor = (outcome: Exclude<Outcome, 'ALL'>): 'success' | 'warning' |
 export default function FileRegister({ jobs, onInspect }: { jobs: Job[]; onInspect: (job: Job) => void }) {
   const [outcome, setOutcome] = useState<Outcome>('ALL')
   const [search, setSearch] = useState('')
+  const [cause, setCause] = useState('ALL')
+  const causes = useMemo(() => [...new Set(jobs.map((job) => job.primary_cause ?? job.failure_code).filter((value): value is string => Boolean(value)))].sort(), [jobs])
   const [bulkDownloading, setBulkDownloading] = useState(false)
   const [downloadError, setDownloadError] = useState('')
   const counts = useMemo(() => jobs.reduce<Record<string, number>>((result, job) => {
@@ -59,10 +62,11 @@ export default function FileRegister({ jobs, onInspect }: { jobs: Job[]; onInspe
     const needle = search.trim().toLowerCase()
     return jobs.filter((job) => {
       if (outcome !== 'ALL' && outcomeCategory(job.status) !== outcome) return false
-      return !needle || [job.source_file, job.source_workbook, job.contract_id, job.failure_code, job.source_year, job.source_type]
+      if (cause !== 'ALL' && (job.primary_cause ?? job.failure_code) !== cause) return false
+      return !needle || [job.source_file, job.source_workbook, job.contract_id, job.primary_cause, job.failure_code, job.source_year, job.source_type]
         .some((value) => String(value ?? '').toLowerCase().includes(needle))
     })
-  }, [jobs, outcome, search])
+  }, [jobs, outcome, search, cause])
 
   const tabs: Outcome[] = ['ALL', 'Succeeded', 'Needs approval', 'Failed', 'Skipped']
   const downloadBulkHandoff = async () => {
@@ -110,6 +114,10 @@ export default function FileRegister({ jobs, onInspect }: { jobs: Job[]; onInspe
                 slotProps={{ input: { startAdornment: <InputAdornment position="start"><SearchIcon fontSize="small" /></InputAdornment> } }}
                 sx={{ minWidth: 300 }}
               />
+              <TextField select size="small" label="Primary cause" value={cause} onChange={(event) => setCause(event.target.value)} sx={{ minWidth: 220 }}>
+                <MenuItem value="ALL">All causes</MenuItem>
+                {causes.map((item) => <MenuItem key={item} value={item}>{item.replaceAll('_', ' ')}</MenuItem>)}
+              </TextField>
               <Button
                 variant="contained"
                 onClick={downloadBulkHandoff}
@@ -164,7 +172,7 @@ export default function FileRegister({ jobs, onInspect }: { jobs: Job[]; onInspe
                       <TableCell>{job.contract_id ?? '—'}</TableCell>
                       <TableCell>{job.output_rows ?? '—'} / {job.source_rows ?? '—'}</TableCell>
                       <TableCell>{job.review_count ?? 0}</TableCell>
-                      <TableCell>{job.failure_code?.replaceAll('_', ' ') ?? '—'}</TableCell>
+                      <TableCell>{(job.primary_cause ?? job.failure_code)?.replaceAll('_', ' ') ?? '—'}</TableCell>
                       <TableCell align="right">
                         <Stack direction="row" justifyContent="flex-end" gap={0.5}>
                           <Button size="small" startIcon={<VisibilityOutlinedIcon />} onClick={() => onInspect(job)} disabled={!job.audit_exists && !job.source_exists}>

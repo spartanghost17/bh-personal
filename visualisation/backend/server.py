@@ -73,11 +73,21 @@ PERFORMANCE_PREREQUISITES = {
     "pos": [31, 73, 52, 53, 35],
 }
 
+CALCULATION_PREREQUISITES = {
+    25: [24], 30: [29, 50], 31: [29, 26], 35: [36, 37, 26],
+    49: [48], 58: [59, 60, 50], 63: [54, 30], 64: [54, 31],
+    65: [35, 31, 52, 10], 66: [35, 31, 52, 10, 54],
+    67: [35, 31, 52, 10], 68: [35, 31, 52, 10, 54],
+    80: [73, 31], 81: [35, 31, 52, 10, 73], 82: [35, 31, 52, 10, 73],
+    83: [84, 90, 91, 92],
+}
+
 EXPORT_COLUMNS = [
     "Outcome", "Year", "Type", "Original file", "Contract", "Migration status",
     "Finding type", "Finding code", "Migrated cell", "Migrated row", "Migrated column alias",
     "Migrated column name", "Original cell(s)", "Original sheet", "Original row", "Original column alias",
     "Original column name", "Original value(s)", "Missing input aliases", "Missing input names",
+    "Missing original cell(s)", "Missing original column name(s)",
     "Required inputs and values", "Actual value", "Expected value", "Reason",
 ]
 
@@ -276,6 +286,18 @@ class MigrationRepository:
                 job["source_exists"] = bool((path := safe_path(job.get("source_workbook"))) and path.is_file())
                 job["output_exists"] = bool((path := safe_path(job.get("output_workbook"))) and path.is_file())
                 job["audit_exists"] = bool((path := safe_path(job.get("audit_workbook"))) and path.is_file())
+                job["primary_cause"] = job.get("primary_cause") or job.get("failure_code")
+                if not job["primary_cause"] and job.get("status") == "PASSED_WITH_REVIEW" and job["audit_exists"]:
+                    try:
+                        audit = load_workbook(safe_path(job.get("audit_workbook")), read_only=True, data_only=True)
+                        try:
+                            if "Review Items" in audit.sheetnames:
+                                codes = Counter(str(item.get("issue_code")) for item in row_dicts(audit["Review Items"]) if item.get("issue_code"))
+                                job["primary_cause"] = codes.most_common(1)[0][0] if codes else None
+                        finally:
+                            audit.close()
+                    except (OSError, KeyError):
+                        job["primary_cause"] = None
 
             self._cache = RegisterCache(mtime_ns=mtime_ns, jobs=jobs)
             return jobs
@@ -476,10 +498,14 @@ class MigrationRepository:
             }
             comparison_rows = row_dicts(workbook["Field Comparison"]) if "Field Comparison" in workbook.sheetnames else []
             comparisons_by_target: dict[tuple[int, int], list[dict[str, Any]]] = {}
+            comparisons_by_source: dict[tuple[int, str, int], dict[str, Any]] = {}
             for comparison in comparison_rows:
                 key = (int(comparison.get("target_row") or 0), int(comparison.get("target_col") or 0))
                 if key[0] and key[1]:
                     comparisons_by_target.setdefault(key, []).append(comparison)
+                source_key = (key[0], str(comparison.get("source_sheet") or ""), int(comparison.get("source_column") or 0))
+                if source_key[0] and source_key[1] and source_key[2]:
+                    comparisons_by_source[source_key] = comparison
             performance_rows = row_dicts(workbook["Performance Evidence"]) if "Performance Evidence" in workbook.sheetnames else []
             performance_by_cell: dict[tuple[int, int], dict[str, Any]] = {}
             for evidence in performance_rows:
@@ -495,6 +521,31 @@ class MigrationRepository:
             def source_name(column: int) -> str | None:
                 value = columns.get(column, {}).get("source_name")
                 return str(value) if value not in (None, "") else None
+
+            def add_required_inputs(row: dict[str, Any], target_row: int, required: list[int]) -> None:
+                if not required or not target_row:
+                    return
+                details = []
+                missing = []
+                for column in dict.fromkeys(required):
+                    comparison = comparisons_by_target.get((target_row, column), [])
+                    value = comparison[0].get("persisted_value") if comparison else None
+                    alias = get_column_letter(column)
+                    details.append(f"{alias} — {column_name(column)} = {export_cell(value) if value not in (None, '') else 'blank'}")
+                    if value in (None, ''):
+                        missing.append(column)
+                row["Required inputs and values"] = "; ".join(details)
+                row["Missing input aliases"] = ", ".join(get_column_letter(column) for column in missing) or None
+                row["Missing input names"] = "; ".join(column_name(column) for column in missing) or None
+                if missing:
+                    missing_source = [mapping for column in missing for mapping in comparisons_by_target.get((target_row, column), [])]
+                    row["Missing original cell(s)"] = "; ".join(dict.fromkeys(
+                        f"{item.get('source_sheet')}!{get_column_letter(int(item.get('source_column')))}{int(item.get('source_excel_row') or item.get('source_row'))}"
+                        for item in missing_source if item.get("source_column") and item.get("source_excel_row")
+                    )) or None
+                    row["Missing original column name(s)"] = "; ".join(dict.fromkeys(
+                        str(item.get("source_header")) for item in missing_source if item.get("source_header")
+                    )) or None
 
             def add_source_evidence(row: dict[str, Any], mappings: list[dict[str, Any]]) -> None:
                 evidence: list[dict[str, Any]] = []
@@ -570,6 +621,8 @@ class MigrationRepository:
                     "Original value(s)": None,
                     "Missing input aliases": None,
                     "Missing input names": None,
+                    "Missing original cell(s)": None,
+                    "Missing original column name(s)": None,
                     "Required inputs and values": None,
                     "Actual value": None,
                     "Expected value": None,
@@ -607,6 +660,8 @@ class MigrationRepository:
                         add_source_evidence(row, source_mappings)
                     else:
                         add_source_evidence(row, comparisons_by_target.get((target_row, target_col), []))
+                        if target_col in CALCULATION_PREREQUISITES:
+                            add_required_inputs(row, target_row, CALCULATION_PREREQUISITES[target_col])
                     results.append(row)
 
             if "Review Items" in workbook.sheetnames:
@@ -624,9 +679,14 @@ class MigrationRepository:
                     row["Original row"] = source_row or None
                     row["Original column alias"] = get_column_letter(source_col) if source_col else None
                     row["Original column name"] = source_name(target_col)
+                    matching_source = comparisons_by_source.get((target_row, source_sheet, source_col))
+                    if matching_source:
+                        row["Original column name"] = matching_source.get("source_header")
                     if source_sheet and source_row and source_col:
                         row["Original cell(s)"] = f"{source_sheet}!{get_column_letter(source_col)}{source_row}"
                         value = issue.get("source_value")
+                        if value in (None, "") and matching_source:
+                            value = matching_source.get("old_value")
                         row["Original value(s)"] = (
                             f"{get_column_letter(source_col)} = {export_cell(value) if value not in (None, '') else 'blank'}"
                         )
@@ -647,6 +707,10 @@ class MigrationRepository:
                     if code == "MANUAL_RCA_REQUIRED":
                         row["Missing input aliases"] = f"{get_column_letter(83)}, {get_column_letter(84)}"
                         row["Missing input names"] = "Main RCA Category; Main RCA Error"
+                    elif code == "LEGACY_PEAK_POF_RETAINED":
+                        add_required_inputs(row, target_row, [35, 36, 37, 26])
+                    elif code in {"EXISTING_RCA_CATEGORY_FALLBACK", "RCA_MAPPING_REVIEW_REQUIRED"}:
+                        add_required_inputs(row, target_row, [83, 84])
                     results.append(row)
             return results
         finally:
