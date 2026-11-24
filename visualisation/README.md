@@ -12,6 +12,9 @@ npm install
 npm run dev
 ```
 
+`npm install` is required once on every fresh clone because `node_modules` is
+generated locally and is intentionally not committed to Git.
+
 Open <http://127.0.0.1:5173>. The command starts both the Python API and the
 Vite frontend. It reads `discovery_output/optimized_migration` by default and
 does not modify any workbook.
@@ -19,11 +22,11 @@ does not modify any workbook.
 To serve a production build on one port:
 
 ```powershell
-npm run build
 npm run serve
 ```
 
-Then open <http://127.0.0.1:8765>.
+`npm run serve` now builds the frontend before starting the API. Then open
+<http://127.0.0.1:8765>.
 
 Set `DIGDB_OUTPUT_ROOT` before starting the app to review a different migration
 output directory.

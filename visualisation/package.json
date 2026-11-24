@@ -8,7 +8,7 @@
     "web": "vite",
     "dev": "concurrently -k -n API,WEB -c cyan,magenta \"npm:api\" \"npm:web\"",
     "build": "tsc -b && vite build",
-    "serve": "..\\.venv\\Scripts\\python.exe backend\\server.py",
+    "serve": "npm run build && npm run api",
     "check:api": "..\\.venv\\Scripts\\python.exe -m unittest discover backend -p \"test_*.py\""
   },
   "dependencies": {

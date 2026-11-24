@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import {
+  Alert,
   Box,
   Card,
   CardContent,
@@ -55,6 +56,7 @@ export default function Dashboard({ summary, jobs, onInspect }: DashboardProps) 
     return `${STATUS_COLORS[status.name] ?? '#6d8ebd'} ${start}deg ${angle}deg`
   }).join(', ')})`
   const largestFailure = Math.max(1, ...failures.map((failure) => failure.value))
+  const plannedJobs = summary.statusCounts.PLANNED ?? 0
 
   return (
     <Stack spacing={2.5}>
@@ -64,6 +66,12 @@ export default function Dashboard({ summary, jobs, onInspect }: DashboardProps) 
           A human-readable view of the latest master register and its audit evidence.
         </Typography>
       </Box>
+
+      {plannedJobs > 0 && (
+        <Alert severity="warning">
+          <strong>Plan-only register:</strong> {plannedJobs} jobs were prepared but Excel migration and persisted validation did not run. No migrated workbooks or Emma review packages can be produced from this register. Run the notebook in <code>excel</code> mode.
+        </Alert>
+      )}
 
       <Tabs value={view} onChange={(_event, value: 'overview' | 'files') => setView(value)} className="dashboard-tabs">
         <Tab value="overview" label="Progress overview" />
