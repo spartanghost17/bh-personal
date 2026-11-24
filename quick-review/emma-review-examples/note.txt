@@ -1,0 +1,19 @@
+Subject: DIGDB migration — decisions needed on missing fields and feature mapping
+
+Hi Emma,
+
+I’ve attached three correlation examples: 451230_30C (passed), 451584_40I (review required), and 451584_16M (failed validation). Each folder contains the original workbook, migrated workbook, and a findings file showing the affected rows, source and destination cells, values, and missing inputs.
+
+Before we approve the remaining files, could you help us confirm these rules?
+1. Fields required for consistency. The template’s Check function flags missing reassessed peak depth, length or width; missing POD/POI/POS results; and missing RCA category or error when an initial POD/POI/POS result is zero. Which of these must always be supplied, and which can be accepted with a documented exception? The mapping workbook describes several other columns, including POF tolerance, as calculated rather than manually supplied.
+2. Missing reassessed dimensions. Some older files have NDE peak length and width but no corresponding ILI reassessed peak length and width. We have left the reassessed fields blank because they describe a different measurement. Should those records fail consistency until the reassessed values are provided, or is there an approved fallback or exception?
+3. Compound feature descriptions. The old files include Dent With Corrosion, External Corrosion, and ILI descriptions such as EXT ML w/ GMA. Those complete phrases are not selectable as feature types in the new template; its choices include Dent, Metal Loss, and Girth Weld Anomaly. Please confirm the primary feature type, any feature/defect association, and ID/OD location for each phrase. We have left unapproved decompositions for review rather than guessing.
+4. Dates stored as text. One cell headed “NDE Report Date” contains Report PAUT_GASCO-001, not a date. Should its migrated date remain blank for correction, or is there an approved date elsewhere in that row we should use?
+5. RCA UNK. In one example, the original Main RCA Error is UNK. The migration retains that error and derives Main RCA Category Unknown using the existing fallback rule. Is that the intended approved pair?
+6. Performance calculations. We are using the backend team’s confirmed 80% certainty for POD, POI and POS. When a required source measurement or identification is missing, we leave the result unresolved and show its missing inputs in the findings file. Please confirm that this is the right treatment for acceptance.
+One separate spreadsheet issue has been fixed in the migration code: a tolerance button used the usually blank Region column to determine the last data row, which caused it to clear results without recalculating them. Region is not being used as a measurement or assigned an invented business value. The attached example workbooks were generated before that fix; I’ll regenerate the final workbooks and retest their buttons.
+
+Could you mark which findings require a source-data correction, which can be waived, and which need a mapping-rule change? That will let us produce a final register with a clear decision for each file.
+
+Thanks,
+Adam
