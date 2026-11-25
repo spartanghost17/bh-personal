@@ -2,6 +2,7 @@ import tempfile
 import unittest
 import csv
 import io
+from datetime import datetime
 from pathlib import Path
 
 from openpyxl import Workbook, load_workbook
@@ -67,6 +68,8 @@ class RepositoryTests(unittest.TestCase):
             mapping.title = "Column Mapping"
             mapping.append(["target_col", "target_name", "source_name"])
             mapping.append([19, "Feature Associations", None])
+            mapping.append([2, "Period (Month & Yr)", "Period (Yr & Qtr)"])
+            mapping.append([11, "ILI Received Date", "ILI Receive Date"])
             mapping.append([28, "ID/OD location", "INT/EXT"])
             mapping.append([91, "POI (I)", None])
             evidence = audit.create_sheet("Performance Evidence")
@@ -81,9 +84,12 @@ class RepositoryTests(unittest.TestCase):
             comparison.append(["Excavation Correlation", 5, 20, "INT/EXT", 6, 28, "ID/OD location", None, None, None])
             comparison.append(["Excavation Correlation", 5, 79, "Main RCA Error", 6, 84, "Main RCA Error", "UNK", "UNK", "UNK"])
             comparison.append(["Excavation Correlation", 5, None, None, 6, 83, "Main RCA Category", None, None, None])
+            comparison.append(["Excavation Correlation", 5, 1, "Period (Yr & Qtr)", 6, 2, "Period (Month & Yr)", 2023, datetime(2023, 5, 1), datetime(2023, 5, 1)])
+            comparison.append(["Excavation Correlation", 5, 10, "ILI Receive Date", 6, 11, "ILI Received Date", datetime(2023, 5, 1), datetime(2023, 5, 1), datetime(2023, 5, 1)])
             reviews = audit.create_sheet("Review Items")
             reviews.append(["issue_code", "source_sheet", "source_row", "source_column", "target_row", "target_col", "source_value", "reason"])
             reviews.append(["MANUAL_RCA_REQUIRED", "Excavation Correlation", 5, None, 6, 83, None, "RCA pair required"])
+            reviews.append(["PERIOD_INFERRED_FROM_ILI_RECEIVE_DATE", "Excavation Correlation", 5, 1, 6, 2, 2023, "Period 2023 used ILI Receive Date 2023-05-01 for month/year"])
             audit.save(audit_path)
 
             register_path = root / "register.xlsx"
@@ -104,6 +110,13 @@ class RepositoryTests(unittest.TestCase):
             self.assertEqual(rows[0]["Original row"], "5")
             self.assertEqual(rows[0]["Original column alias"], "— (target S derived); T")
             self.assertEqual(rows[0]["Original column name"], "No one-to-one legacy column for Feature Associations; INT/EXT")
+            date_review = next(row for row in rows if row["Finding code"] == "PERIOD_INFERRED_FROM_ILI_RECEIVE_DATE")
+            self.assertEqual(date_review["Original cell(s)"], "Excavation Correlation!A5; Excavation Correlation!J5")
+            self.assertEqual(date_review["Original value(s)"], "A = 2023; J = 2023-05-01T00:00:00")
+            self.assertEqual(date_review["Expected value"], "2023-05-01T00:00:00")
+            self.assertEqual(date_review["Actual value"], "2023-05-01T00:00:00")
+            self.assertIn("J (original) ILI Receive Date", date_review["Required inputs and values"])
+            self.assertIn("at Excavation Correlation!J5", date_review["Reason"])
             rca = next(issue for issue in repository.job_detail("0")["issues"] if issue["issue_code"] == "MANUAL_RCA_REQUIRED")
             self.assertEqual(rca["source_column"], 79)
             self.assertEqual(rca["source_value"], "UNK")
@@ -112,7 +125,8 @@ class RepositoryTests(unittest.TestCase):
             xlsx_name, xlsx_body = repository.job_findings_xlsx("0")
             self.assertEqual(xlsx_name, "TEST_01A_migration_findings.xlsx")
             handoff = load_workbook(io.BytesIO(xlsx_body), data_only=True)
-            self.assertEqual(handoff.sheetnames, ["How to review", "File Summary", "Findings"])
+            self.assertEqual(handoff.sheetnames, ["How to review", "File Summary", "Findings", "Date Fallbacks"])
+            self.assertEqual(handoff["Date Fallbacks"].max_row, 2)
             findings = handoff["Findings"]
             headers = {cell.value: cell.column for cell in findings[1]}
             self.assertEqual(len(findings.tables), 0)

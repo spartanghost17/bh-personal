@@ -63,6 +63,10 @@ REVIEW_TARGET_COLUMNS = {
     "PERIOD_INFERRED_FROM_ILI_REPORT_DATE": 2,
     "PERIOD_INFERRED_FROM_ILI_RECEIVE_DATE": 2,
 }
+DATE_FALLBACK_CODES = {
+    "PERIOD_INFERRED_FROM_ILI_REPORT_DATE",
+    "PERIOD_INFERRED_FROM_ILI_RECEIVE_DATE",
+}
 
 PERFORMANCE_PREREQUISITES = {
     "pod_i": [30, 35, 36, 37, 10, 52],
@@ -675,6 +679,8 @@ class MigrationRepository:
                         target_row = lineage.get((source_sheet, source_row), 0)
                     target_col = int(issue.get("target_col") or REVIEW_TARGET_COLUMNS.get(code) or 0)
                     row = base_row("Review", code, target_row, target_col)
+                    target_comparisons = comparisons_by_target.get((target_row, target_col), [])
+                    target_comparison = target_comparisons[0] if target_comparisons else None
                     row["Original sheet"] = source_sheet or None
                     row["Original row"] = source_row or None
                     row["Original column alias"] = get_column_letter(source_col) if source_col else None
@@ -696,7 +702,8 @@ class MigrationRepository:
                             "RCA_MAPPING_REVIEW_REQUIRED", "RCA_PAIR_MISMATCH",
                         } else target_col
                         add_source_evidence(row, comparisons_by_target.get((target_row, related_col), []))
-                    row["Actual value"] = export_cell(issue.get("source_value"))
+                    row["Actual value"] = export_cell(target_comparison.get("persisted_value")) if target_comparison else None
+                    row["Expected value"] = export_cell(target_comparison.get("expected_value")) if target_comparison else None
                     row["Reason"] = str(issue.get("reason") or "")
                     required_inputs = issue.get("required_inputs")
                     if isinstance(required_inputs, dict):
@@ -711,6 +718,31 @@ class MigrationRepository:
                         add_required_inputs(row, target_row, [35, 36, 37, 26])
                     elif code in {"EXISTING_RCA_CATEGORY_FALLBACK", "RCA_MAPPING_REVIEW_REQUIRED"}:
                         add_required_inputs(row, target_row, [83, 84])
+                    elif code == "PERIOD_INFERRED_FROM_ILI_RECEIVE_DATE":
+                        receive_comparisons = comparisons_by_target.get((target_row, 11), [])
+                        evidence = [item for item in (target_comparison, receive_comparisons[0] if receive_comparisons else None) if item]
+                        add_source_evidence(row, evidence)
+                        row["Required inputs and values"] = "; ".join(
+                            f"{get_column_letter(int(item['source_column']))} (original) {item.get('source_header') or item.get('target_header')} = "
+                            f"{export_cell(item.get('old_value')) if item.get('old_value') not in (None, '') else 'blank'}"
+                            for item in evidence if item.get("source_column")
+                        ) or None
+                        if target_comparison and receive_comparisons:
+                            receive = receive_comparisons[0]
+                            source_address = (
+                                f"{receive.get('source_sheet')}!"
+                                f"{get_column_letter(int(receive['source_column']))}"
+                                f"{int(receive.get('source_excel_row') or receive.get('source_row'))}"
+                                if receive.get("source_sheet") and receive.get("source_column")
+                                and (receive.get("source_excel_row") or receive.get("source_row")) else "original ILI Receive Date cell"
+                            )
+                            period_value = export_cell(target_comparison.get("old_value"))
+                            receive_value = export_cell(receive.get("old_value"))
+                            row["Reason"] = (
+                                f"Source Period {period_value if period_value not in (None, '') else 'blank'} had no month/quarter; "
+                                f"used ILI Receive Date {receive_value} at {source_address} "
+                                f"to set migrated Period {row['Actual value']}."
+                            )
                     results.append(row)
             return results
         finally:
@@ -755,6 +787,13 @@ class MigrationRepository:
         findings_sheet.append(EXPORT_COLUMNS)
         for row in findings:
             findings_sheet.append([export_cell(row.get(column)) for column in EXPORT_COLUMNS])
+        date_rows = [row for row in findings if row.get("Finding code") in DATE_FALLBACK_CODES]
+        date_sheet = None
+        if date_rows:
+            date_sheet = workbook.create_sheet("Date Fallbacks")
+            date_sheet.append(EXPORT_COLUMNS)
+            for row in date_rows:
+                date_sheet.append([export_cell(row.get(column)) for column in EXPORT_COLUMNS])
 
         guide = workbook.create_sheet("How to review", 0)
         guide.append(["DIGDB migration handoff"])
@@ -776,6 +815,10 @@ class MigrationRepository:
             guide.cell(row_number, 1).fill = PatternFill("solid", fgColor=color)
         guide["A9"].alignment = Alignment(wrap_text=True, vertical="top")
         guide.merge_cells("A9:B11")
+        if date_rows:
+            guide["A12"] = "Date Fallbacks lists every Period whose month/year came from ILI Receive Date. It shows both original cells, the expected date and the saved migrated date."
+            guide["A12"].alignment = Alignment(wrap_text=True, vertical="top")
+            guide.merge_cells("A12:B13")
 
         fills = {
             "Succeeded": PatternFill("solid", fgColor="C6EFCE"),
@@ -793,7 +836,7 @@ class MigrationRepository:
         missing_columns = tuple(finding_columns[name] for name in ("Original cell(s)", "Original row", "Original column alias", "Original column name", "Missing input aliases", "Missing input names"))
         wrapped_columns = tuple(finding_columns[name] for name in ("Original cell(s)", "Required inputs and values", "Reason"))
         wrapped_alignment = Alignment(wrap_text=True, vertical="top")
-        for sheet in (summary, findings_sheet):
+        for sheet in (summary, findings_sheet, *([date_sheet] if date_sheet is not None else [])):
             sheet.freeze_panes = "A2"
             sheet.auto_filter.ref = sheet.dimensions
             for cell in sheet[1]:
@@ -803,7 +846,7 @@ class MigrationRepository:
                 outcome = row[0].value
                 if outcome in fills:
                     row[0].fill = fills[outcome]
-                if sheet.title == "Findings":
+                if sheet.title in {"Findings", "Date Fallbacks"}:
                     attention_fill = validation_fill if row[finding_columns["Finding type"]].value == "Validation" else review_fill
                     for column in attention_columns:
                         row[column].fill = attention_fill
