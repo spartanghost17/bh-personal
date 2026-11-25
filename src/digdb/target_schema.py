@@ -147,33 +147,43 @@ def run_target_schema_calculation(
     started = time.perf_counter()
     performance_evidence: list[dict] = []
     certainty = None
-    while process.poll() is None:
-        if time.perf_counter() - started > timeout_seconds:
-            _stop_private_worker(process, events_path)
-            raise TimeoutError(f"Target-schema Excel calculation exceeded {timeout_seconds}s")
-        if matrix_path.exists() and not performance_path.exists():
-            payload = json.loads(matrix_path.read_text(encoding="utf-8"))
-            dense = {6 + index: values for index, values in enumerate(payload["canonical_rows"])}
-            writes, performance_evidence, certainty = performance_callback(dense, len(dense))
-            translated = []
-            for item in writes:
-                canonical_column = int(item["target_col"])
-                native_column = column_map.get(canonical_column)
-                if native_column is None:
-                    continue
-                translated.append(
-                    {
-                        **item,
-                        "target_row": row_numbers[int(item["target_row"]) - 6],
-                        "target_col": native_column,
-                        "canonical_col": canonical_column,
-                    }
-                )
-            for item in performance_evidence:
-                dense_row = int(item["target_excel_row"])
-                item["target_excel_row"] = row_numbers[dense_row - 6]
-            _atomic_json(performance_path, translated)
-        time.sleep(0.05)
+    try:
+        next_report = 30
+        while process.poll() is None:
+            elapsed = time.perf_counter() - started
+            if elapsed > timeout_seconds:
+                raise TimeoutError(f"Target-schema Excel calculation exceeded {timeout_seconds}s; events: {events_path}")
+            if elapsed >= next_report:
+                latest = _read_events(events_path)
+                stage = latest[-1].get("stage") if latest else "starting Excel"
+                print(f"    [target calculation {int(elapsed)}s] {sheet}: {stage}", flush=True)
+                next_report += 30
+            if matrix_path.exists() and not performance_path.exists():
+                payload = json.loads(matrix_path.read_text(encoding="utf-8"))
+                dense = {6 + index: values for index, values in enumerate(payload["canonical_rows"])}
+                writes, performance_evidence, certainty = performance_callback(dense, len(dense))
+                translated = []
+                for item in writes:
+                    canonical_column = int(item["target_col"])
+                    native_column = column_map.get(canonical_column)
+                    if native_column is None:
+                        continue
+                    translated.append(
+                        {
+                            **item,
+                            "target_row": row_numbers[int(item["target_row"]) - 6],
+                            "target_col": native_column,
+                            "canonical_col": canonical_column,
+                        }
+                    )
+                for item in performance_evidence:
+                    dense_row = int(item["target_excel_row"])
+                    item["target_excel_row"] = row_numbers[dense_row - 6]
+                _atomic_json(performance_path, translated)
+            time.sleep(0.05)
+    except Exception:
+        _stop_private_worker(process, events_path)
+        raise
     if process.returncode != 0 or not result_path.exists():
         detail = events_path.read_text(encoding="utf-8") if events_path.exists() else "no worker log"
         _stop_private_worker(process, events_path)
@@ -230,16 +240,45 @@ def _worker(job_path: Path) -> None:  # pragma: no cover - exercised with deskto
         ws = book.Worksheets(job["sheet"])
         excel.Calculation = -4135
 
+        last_column = max(len(headers), max(column_map.values()))
+        first_row, last_row = min(rows), max(rows)
+        block = ws.Range(ws.Cells(first_row, 1), ws.Cells(last_row, last_column)).Value2
+        if first_row == last_row and (
+            not isinstance(block, (tuple, list)) or
+            (block and not isinstance(block[0], (tuple, list)))
+        ):
+            block = (block,)
+        row_cache = {row: list(block[row - first_row]) for row in rows}
+        pending: dict[int, dict[int, Any]] = {}
+
+        def flush() -> None:
+            for native, values in pending.items():
+                ordered = sorted(values)
+                runs: list[list[int]] = []
+                for row in ordered:
+                    if not runs or row != runs[-1][-1] + 1:
+                        runs.append([])
+                    runs[-1].append(row)
+                for run in runs:
+                    if len(run) == 1:
+                        ws.Cells(run[0], native).Value2 = values[run[0]]
+                    else:
+                        ws.Range(ws.Cells(run[0], native), ws.Cells(run[-1], native)).Value2 = tuple((values[row],) for row in run)
+            pending.clear()
+
         def get(row: int, canonical_column: int) -> Any:
             native = column_map.get(canonical_column)
-            return None if native is None else ws.Cells(row, native).Value2
+            return None if native is None else row_cache[row][native - 1]
 
         def put(row: int, canonical_column: int, value: Any) -> bool:
             native = column_map.get(canonical_column)
             if native is None:
                 return False
-            ws.Cells(row, native).Value2 = value
+            row_cache[row][native - 1] = value
+            pending.setdefault(native, {})[row] = value
             return True
+
+        unit_cells = {column: ws.Cells(5, column_map.get(column, 1)).Value2 for column in (36, 59)}
 
         def orientation(value: Any) -> int | None:
             if value in (None, ""):
@@ -311,13 +350,13 @@ def _worker(job_path: Path) -> None:  # pragma: no cover - exercised with deskto
             if raw_depth is not None and awt not in (None, 0):
                 put(row, 31, round(raw_depth / awt * 100, 1))
             if "metal loss" in str(get(row, 18) or "").casefold():
-                nde_pof = pof(get(row, 36), get(row, 37), get(row, 26), ws.Cells(5, column_map.get(36, 1)).Value2)
+                nde_pof = pof(get(row, 36), get(row, 37), get(row, 26), unit_cells[36])
                 if nde_pof:
                     put(row, 35, nde_pof)
                 elif get(row, 35) not in valid_pof:
                     missing(row, 35, [36, 37, 26], "NDE Peak POF needs positive NDE peak length, width and actual wall thickness")
             if "metal loss" in str(get(row, 41) or "").casefold():
-                ili_pof = pof(get(row, 59), get(row, 60), get(row, 50), ws.Cells(5, column_map.get(59, 1)).Value2)
+                ili_pof = pof(get(row, 59), get(row, 60), get(row, 50), unit_cells[59])
                 if ili_pof:
                     put(row, 58, ili_pof)
                 elif get(row, 58) not in valid_pof:
@@ -333,6 +372,7 @@ def _worker(job_path: Path) -> None:  # pragma: no cover - exercised with deskto
             provider = excel.Workbooks.Open(job["template"], UpdateLinks=0, ReadOnly=True)
             provider_name = provider.Name
         spec_cache: dict[tuple, tuple[float, float] | None] = {}
+        findspec_arity = 9
         event("findspec_start", provider=provider_name)
         for row in rows:
             feature, technology, category, specification = get(row, 18), get(row, 8), get(row, 35), get(row, 52)
@@ -351,7 +391,25 @@ def _worker(job_path: Path) -> None:  # pragma: no cover - exercised with deskto
                 )
                 if arguments not in spec_cache:
                     try:
-                        bounds = excel.Run("'" + provider_name.replace("'", "''") + "'!FindSpec", *arguments)
+                        macro = "'" + provider_name.replace("'", "''") + "'!FindSpec"
+                        try:
+                            bounds = excel.Run(macro, *arguments[:findspec_arity])
+                        except Exception as exc:
+                            # Older distributed workbooks have an eight-argument FindSpec;
+                            # the current template adds an optional inspection technology.
+                            if findspec_arity == 9 and "-2147352562" in str(exc):
+                                bounds = excel.Run(macro, *arguments[:8])
+                                findspec_arity = 8
+                                event("findspec_legacy_signature", arguments=8)
+                            elif provider is None and "Cannot run the macro" in str(exc):
+                                provider = excel.Workbooks.Open(job["template"], UpdateLinks=0, ReadOnly=True)
+                                provider_name = provider.Name
+                                macro = "'" + provider_name.replace("'", "''") + "'!FindSpec"
+                                findspec_arity = 9
+                                event("findspec_template_fallback", source=book.Name, provider=provider_name)
+                                bounds = excel.Run(macro, *arguments)
+                            else:
+                                raise
                         flat: list[Any] = []
 
                         def flatten(value: Any) -> None:
@@ -391,14 +449,18 @@ def _worker(job_path: Path) -> None:  # pragma: no cover - exercised with deskto
         event("findspec_complete", unique_queries=len(spec_cache))
 
         canonical_rows = [[get(row, column) for column in range(1, 96)] for row in rows]
-        Path(job["matrix"]).write_text(json.dumps({"canonical_rows": canonical_rows}, default=str), encoding="utf-8")
+        flush()
+        _atomic_json(Path(job["matrix"]), {"canonical_rows": canonical_rows})
         event("await_performance")
         performance_path = Path(job["performance"])
         while not performance_path.exists():
             time.sleep(0.05)
         performance_writes = json.loads(performance_path.read_text(encoding="utf-8"))
         for item in performance_writes:
-            ws.Cells(int(item["target_row"]), int(item["target_col"])).Value2 = item["value"]
+            row, column = int(item["target_row"]), int(item["target_col"])
+            row_cache[row][column - 1] = item["value"]
+            pending.setdefault(column, {})[row] = item["value"]
+        flush()
         event("performance_written", count=len(performance_writes))
 
         consistency_issues: list[dict] = []
@@ -427,12 +489,16 @@ def _worker(job_path: Path) -> None:  # pragma: no cover - exercised with deskto
                 for column in (30, 31, 54):
                     issue(row, column, "At least one initial/reassessed NDE depth or ILI reported depth is required")
             for column, value in zip((30, 31, 54), depths):
-                if value is not None and not 0 <= value <= 100:
-                    issue(row, column, "Depth must be between 0 and 100 percent")
+                if get(row, column) not in (None, "") and (
+                    value is None or value > 100 or
+                    (value < 0 if column in (30, 31) and get(row, 18) == "Nothing Found" else value <= 0)
+                ):
+                    issue(row, column, "Depth must be positive and at most 100 percent; NDE zero is allowed for Nothing Found")
             for column, label in ((73, "ILI Final Peak Depth"), (74, "Peak LENGTH Reassessed"), (75, "Peak WIDTH Reassessed")):
                 value = number(get(row, column))
-                if value is None or value <= 0:
-                    issue(row, column, f"{label} must be a positive value; copy the reported value when unchanged")
+                zero_allowed = get(row, 41) == "nothing_reported" or str(get(row, 84) or "").startswith(("FP ", "FN "))
+                if value is None or (value < 0 if zero_allowed else value <= 0):
+                    issue(row, column, f"{label} must be positive, or zero for nothing_reported/FP/FN; copy reported value when unchanged")
             for column, label in zip(range(90, 96), ("POD (I)", "POI (I)", "POS (I)", "POD", "POI", "POS")):
                 value = number(get(row, column))
                 if value is None or value not in allowed:

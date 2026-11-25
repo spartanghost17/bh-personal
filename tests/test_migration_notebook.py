@@ -16,6 +16,7 @@ from unittest.mock import patch
 
 from openpyxl import Workbook, load_workbook
 from digdb.target_schema import build_target_column_map
+from digdb.progress_tracker import _top_target_findings, build_progress_tracker
 
 ROOT = Path(__file__).resolve().parents[1]
 NOTEBOOK = ROOT / 'src/notebook/digdb_discovery_cleansing_and_migration_sizing_v5_85-full-migration.ipynb'
@@ -73,6 +74,13 @@ class MigrationRegressionTests(unittest.TestCase):
             self.assertIsNone(plan['writes'][(6,col)]['value'])
             self.assertTrue(any(r['issue_code']=='REASSESSED_ILI_DIMENSION_MISSING'
                                 and r['target_col']==col for r in plan['reviews']))
+
+    def test_depth_buttons_warn_when_legacy_source_has_only_percentages(self):
+        record = self.stage['contracts']['452055_26B'][0]
+        plan = self.ns['plan_contract']([record], self.authorities)
+        self.assertIsNone(plan['writes'][(6, 29)]['value'])
+        self.assertTrue(any(item['issue_code'] == 'NDE_DEPTH_BUTTON_REQUIRES_MM'
+                            and item['target_col'] == 29 for item in plan['reviews']))
 
     def test_legacy_peak_pof_requires_same_record_and_missing_calculation_inputs(self):
         base = self.stage['contracts']['452055_26B'][0]
@@ -508,6 +516,50 @@ class MigrationRegressionTests(unittest.TestCase):
                 self.assertEqual(results[0]['failure_code'],'EXCEL_AUTOMATION_FAILED')
                 source.write_bytes(b'changed source')
                 self.assertNotEqual(self.ns['fingerprint'](source),fingerprint)
+
+
+class ProgressTrackerTests(unittest.TestCase):
+    def test_tracker_summarizes_target_consistency_cells(self):
+        with tempfile.TemporaryDirectory(dir=ROOT) as folder:
+            audit = Path(folder) / 'calculation_audit.xlsx'
+            logs = audit.parent / 'logs'
+            logs.mkdir()
+            (logs / 'target_result.json').write_text(json.dumps({'consistency_issues': [
+                {'target_col': 70, 'reason': 'Peak LENGTH Reassessed is blank'},
+                {'target_col': 70, 'reason': 'Peak LENGTH Reassessed is blank'},
+                {'target_col': 78, 'reason': 'RCA Category is blank'},
+            ]}), encoding='utf-8')
+            summary = _top_target_findings({'migration_route': 'TARGET_SCHEMA_CALCULATION_ONLY',
+                                            'audit_workbook': str(audit)})
+            self.assertIn('BR Peak LENGTH Reassessed is blank (2 cells)', summary)
+            self.assertIn('BZ RCA Category is blank (1 cell)', summary)
+
+    def test_tracker_counts_laserscan_separately_and_includes_charts(self):
+        with tempfile.TemporaryDirectory(dir=ROOT) as folder:
+            root = Path(folder)
+            data = root / 'data'
+            laser = data / '2024' / 'LaserScan - DigCom' / 'scan.xlsm'
+            other = data / '2024' / 'Non LaserScan' / 'legacy.xlsm'
+            laser.parent.mkdir(parents=True)
+            other.parent.mkdir(parents=True)
+            laser.touch()
+            other.touch()
+            register = root / 'register.xlsx'
+            book = Workbook()
+            sheet = book.active
+            sheet.title = 'Contract Register'
+            sheet.append(('source_workbook', 'contract_id', 'status', 'failure_code', 'notebook_version'))
+            sheet.append((str(other), '451111_20A', 'PASSED', '', '5.96'))
+            sheet.append((str(other), '451111_20B', 'FAILED_VALIDATION', 'PERFORMANCE_OUTPUT_INCOMPLETE', '5.96'))
+            book.save(register)
+            output = build_progress_tracker(register, data, root / 'john.xlsx')
+            report = load_workbook(output)
+            self.assertEqual(report['Executive Summary']['B7'].value, 2)
+            self.assertEqual(report['Executive Summary']['B14'].value, 1)
+            self.assertEqual(report['LaserScan Inventory'].max_row, 2)
+            self.assertEqual(report['Job Tracker'].max_row, 3)
+            self.assertEqual(len(report['Executive Summary']._charts), 2)
+            report.close()
 
 
 if __name__ == '__main__':
