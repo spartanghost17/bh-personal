@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import re
 from collections import Counter
@@ -23,17 +24,18 @@ YEARS = (2023, 2024, 2025)
 BLUE = "17365D"
 WHITE = "FFFFFF"
 PALETTE = {
-    "Accepted": "D9EAD3",
-    "Business review": "FFF2CC",
-    "Data or calculation blocker": "FCE4D6",
-    "Technical retry": "F4CCCC",
-    "Not processed": "D9E2F3",
+    "Converted - accepted": "D9EAD3",
+    "Converted - business review": "FFF2CC",
+    "Converted - data follow-up": "FCE4D6",
+    "Technical conversion failure": "F4CCCC",
+    "Excluded from scope": "D9E2F3",
 }
-WORK_STATES = ("Done", "In progress", "Ready for review", "Blocked", "Not started", "Excluded")
+WORK_STATES = ("Done", "In progress", "Ready for review", "Ready for data follow-up", "Blocked", "Not started", "Excluded")
 STATE_COLORS = {
     "Done": "D9EAD3",
     "In progress": "CFE2F3",
     "Ready for review": "FFF2CC",
+    "Ready for data follow-up": "FCE4D6",
     "Blocked": "FCE4D6",
     "Not started": "E7E6E6",
     "Excluded": "D9E2F3",
@@ -47,14 +49,14 @@ def _year(path: str) -> int | None:
 
 def _category(status: str) -> str:
     if status == "PASSED":
-        return "Accepted"
+        return "Converted - accepted"
     if status == "PASSED_WITH_REVIEW":
-        return "Business review"
+        return "Converted - business review"
     if status == "FAILED_VALIDATION":
-        return "Data or calculation blocker"
+        return "Converted - data follow-up"
     if status.startswith("FAILED"):
-        return "Technical retry"
-    return "Not processed"
+        return "Technical conversion failure"
+    return "Excluded from scope"
 
 
 def _action(status: str, code: str) -> str:
@@ -77,7 +79,7 @@ def _work_state(status: str) -> str:
     if status == "PASSED_WITH_REVIEW":
         return "Ready for review"
     if status == "FAILED_VALIDATION":
-        return "Blocked"
+        return "Ready for data follow-up"
     if status == "SKIPPED_NOT_CORRELATION_SOURCE":
         return "Excluded"
     if status.startswith("FAILED"):
@@ -114,10 +116,10 @@ def _existing_assignments(path: Path) -> tuple[dict, dict]:
             if "Job Tracker" in book:
                 rows = book["Job Tracker"].values
                 header = {name: index for index, name in enumerate(next(rows, ())) if name}
-                if all(name in header for name in ("Year", "Source file", "Contract / sheet", "Route", "Status", "Work state", "Assigned to")):
+                if all(name in header for name in ("Year", "Source file", "Contract / sheet", "Route", "Status", "Outcome", "Work state", "Assigned to")):
                     for row in rows:
                         key = _job_key(*(row[header[name]] for name in ("Year", "Source file", "Contract / sheet", "Route")))
-                        jobs[key] = (row[header["Status"]], row[header["Work state"]], row[header["Assigned to"]])
+                        jobs[key] = (row[header["Status"]], row[header["Outcome"]], row[header["Work state"]], row[header["Assigned to"]])
             if "LaserScan Inventory" in book:
                 rows = book["LaserScan Inventory"].values
                 header = {name: index for index, name in enumerate(next(rows, ())) if name}
@@ -177,6 +179,52 @@ def _top_target_findings(job: dict) -> str:
     )
 
 
+def _issue_tag(finding: dict) -> str:
+    reason = str(finding.get("Reason") or "")
+    column = str(finding.get("Migrated column name") or "")
+    if "ID/OD identification input missing" in reason:
+        return "ID/OD identification input"
+    if "Main RCA Category" in reason:
+        return "Main RCA Category"
+    if "Main RCA Error" in reason:
+        return "Main RCA Error"
+    if "Peak LENGTH Reassessed" in reason:
+        return "Peak LENGTH Reassessed"
+    if "Peak WIDTH Reassessed" in reason:
+        return "Peak WIDTH Reassessed"
+    if "ILI Final Peak Depth" in reason:
+        return "ILI Final Peak Depth"
+    if column:
+        return column
+    return str(finding.get("Finding code") or "Other issue")
+
+
+def _finding_summaries(emma_root: Path) -> tuple[dict, Counter, dict]:
+    """Summarise exact validation findings without calling dependent outputs source gaps."""
+    summaries: dict[tuple[str, str, str], dict] = {}
+    theme_rows: Counter = Counter()
+    theme_jobs: dict[str, set] = {}
+    if not emma_root.is_dir():
+        return summaries, theme_rows, theme_jobs
+    for path in emma_root.rglob("*_migration_findings.csv"):
+        with path.open("r", encoding="utf-8-sig", newline="") as stream:
+            for finding in csv.DictReader(stream):
+                if finding.get("Finding type") != "Validation":
+                    continue
+                key = (str(finding.get("Year") or ""), str(finding.get("Original file") or ""), str(finding.get("Contract") or ""))
+                item = summaries.setdefault(key, {"cells": set(), "tags": Counter(), "finding_rows": 0})
+                item["finding_rows"] += 1
+                cell = str(finding.get("Migrated cell") or "").strip()
+                if cell:
+                    item["cells"].add(cell)
+                names = [name.strip() for name in str(finding.get("Missing input names") or "").split(";") if name.strip()]
+                for tag in set(names or [_issue_tag(finding)]):
+                    item["tags"][tag] += 1
+                    theme_rows[tag] += 1
+                    theme_jobs.setdefault(tag, set()).add(key)
+    return summaries, theme_rows, theme_jobs
+
+
 def _style_table(sheet, widths: list[int], *, status_column: int | None = None) -> None:
     sheet.freeze_panes = "A2"
     sheet.auto_filter.ref = sheet.dimensions
@@ -202,7 +250,7 @@ def _build_progress_board(book: Workbook, tracker, laser_sheet, register: Path) 
         board.column_dimensions[get_column_letter(col)].width = 15
     board.row_dimensions[1].height = 34
     board.merge_cells("A1:O1")
-    board["A1"] = "DIGDB | Migration work board"
+    board["A1"] = "DIGDB | Conversion progress and data follow-up"
     board["A1"].font = Font(size=20, bold=True, color=WHITE)
     board["A1"].fill = PatternFill("solid", fgColor=BLUE)
     board.merge_cells("A2:O2")
@@ -219,18 +267,20 @@ def _build_progress_board(book: Workbook, tracker, laser_sheet, register: Path) 
     unassigned = sum(row[16] in (None, "", "Unassigned") for row in job_rows) + sum(
         row[5] in (None, "", "Unassigned") for row in laser_rows)
     technical = sum(str(row[4] or "").startswith("FAILED_TECHNICAL") for row in job_rows)
+    converted = sum(row[4] in ("PASSED", "PASSED_WITH_REVIEW", "FAILED_VALIDATION") for row in job_rows)
+    target_updates = sum(row[3] == "TARGET_SCHEMA_CALCULATION_ONLY" and row[4] in ("PASSED", "PASSED_WITH_REVIEW", "FAILED_VALIDATION") for row in job_rows)
+    legacy_conversions = converted - target_updates
 
     cards = (
-        (1, "DONE", job_states["Done"], "Non-LaserScan jobs accepted", "John / approver", "Confirm sign-off and archive"),
-        (4, "IN PROGRESS", job_states["In progress"] + laser_states["In progress"], "Confirmed active items", "Named assignee needed", "Set work state and assignee in the detail sheets"),
-        (7, "READY FOR REVIEW", job_states["Ready for review"], "Migrated; business decision pending", "Emma / business reviewer", "Review documented exceptions"),
-        (10, "BLOCKED", job_states["Blocked"], "Validation inputs or rules unresolved", "Source data owner + Emma", "Supply inputs or approve exceptions, then rerun"),
-        (13, "NOT STARTED", laser_states["Not started"], "LaserScan source workbooks", "Migration team", "Plan mapping and pilot"),
+        (1, "OUTPUTS PRODUCED", converted, "All eligible Non-LaserScan jobs have an output", "Migration team", "Hand off converted workbooks" , "D9EAD3"),
+        (4, "BUSINESS REVIEW", sum(row[4] == "PASSED_WITH_REVIEW" for row in job_rows), "Converted; review items remain", "Emma / business reviewer", "Decide documented exceptions", "FFF2CC"),
+        (7, "DATA FOLLOW-UP", sum(row[4] == "FAILED_VALIDATION" for row in job_rows), "Converted; inputs or rules need attention", "Source data owner + Emma", "Use ranked Data Follow-Up sheet", "FCE4D6"),
+        (10, "TECHNICAL FAILURES", technical, "Conversion or automation failures", "Migration team", "Investigate and rerun if any appear", "F4CCCC"),
+        (13, "LASERSCAN BACKLOG", laser_states["Not started"], "Source workbooks not yet processed", "Migration team", "Plan mapping and pilot", "E7E6E6"),
     )
-    for start, title, count, detail, role, next_step in cards:
+    for start, title, count, detail, role, next_step, color in cards:
         end = start + 2
         a, b = get_column_letter(start), get_column_letter(end)
-        color = STATE_COLORS[title.capitalize()]
         for r1, r2, value, size in ((4, 4, title, 11), (5, 7, count, 30),
                                     (8, 10, detail, 12), (11, 12, f"Next: {next_step}", 10),
                                     (13, 14, f"Suggested: {role}", 10)):
@@ -245,14 +295,14 @@ def _build_progress_board(book: Workbook, tracker, laser_sheet, register: Path) 
         board.row_dimensions[row].height = 20
 
     board.merge_cells("A16:O16")
-    board["A16"] = (f"Migration workbooks produced: {sum(row[4] in ('PASSED', 'PASSED_WITH_REVIEW', 'FAILED_VALIDATION') for row in job_rows)}"
-                     f"  |  Technical failures: {technical}  |  Named owners still unassigned: {unassigned}"
-                     f"  |  Excluded source: {job_states['Excluded']}")
+    board["A16"] = (f"Produced: {converted}/{converted + technical} eligible jobs"
+                     f"  |  Legacy conversions: {legacy_conversions}  |  Existing-schema calculation updates: {target_updates}"
+                     f"  |  Excluded source: {job_states['Excluded']}  |  Named owners unassigned: {unassigned}")
     board["A16"].font = Font(bold=True, color=WHITE)
     board["A16"].fill = PatternFill("solid", fgColor=BLUE)
     board.row_dimensions[16].height = 25
     board.merge_cells("A17:O17")
-    board["A17"] = "Work states and Assigned to are editable in the detail sheets. Unassigned means no named owner is confirmed; suggested roles are routing guidance. Rebuild this report to refresh the board after edits."
+    board["A17"] = "Data follow-up is not a failed conversion. For missing-data priorities, use Data Follow-Up and Missing Data Themes. Work state and Assigned to are editable in the detail sheets; regenerate to refresh this board."
     board["A17"].alignment = Alignment(wrap_text=True, vertical="center")
     board["A17"].font = Font(color="44546A", italic=True)
     board.row_dimensions[17].height = 30
@@ -267,11 +317,11 @@ def _build_progress_board(book: Workbook, tracker, laser_sheet, register: Path) 
         cell.fill = PatternFill("solid", fgColor=BLUE)
         cell.font = Font(color=WHITE, bold=True)
     queue = (
-        ("Done", job_states["Done"], "Confirm final sign-off", "John / approver"),
-        ("In progress", job_states["In progress"] + laser_states["In progress"], "Continue assigned work; no active items are confirmed unless marked here", "Assigned owner"),
-        ("Ready for review", job_states["Ready for review"], "Resolve audit review items and decide acceptance", "Emma / business reviewer"),
-        ("Blocked: legacy", sum(row[6] == "PERFORMANCE_OUTPUT_INCOMPLETE" for row in job_rows), "Provide missing performance inputs or agree exceptions", "Source data owner + Emma"),
-        ("Blocked: target schema", sum(row[6] == "TARGET_SCHEMA_CONSISTENCY_FAILURE" for row in job_rows), "Review reassessed dimensions, ID/OD and RCA inputs", "Source data owner + Emma"),
+        ("Converted", converted, "Converted output available; acceptance and data review are separate", "Migration team"),
+        ("Business review", sum(row[4] == "PASSED_WITH_REVIEW" for row in job_rows), "Resolve audit review items and decide acceptance", "Emma / business reviewer"),
+        ("Data follow-up: legacy", sum(row[6] == "PERFORMANCE_OUTPUT_INCOMPLETE" for row in job_rows), "Provide missing performance inputs or agree exceptions", "Source data owner + Emma"),
+        ("Data follow-up: existing schema", sum(row[6] == "TARGET_SCHEMA_CONSISTENCY_FAILURE" for row in job_rows), "Review reassessed dimensions, ID/OD and RCA inputs", "Source data owner + Emma"),
+        ("Confirmed in progress", job_states["In progress"] + laser_states["In progress"], "Continue assigned work; the register does not track live activity", "Assigned owner"),
         ("LaserScan backlog", laser_states["Not started"], "Plan source mapping and first pilot", "Migration team"),
         ("Excluded", job_states["Excluded"], "Confirm this file is outside correlation scope", "Migration team"),
     )
@@ -287,7 +337,7 @@ def _build_progress_board(book: Workbook, tracker, laser_sheet, register: Path) 
                 cell.font = Font(bold=True, color=BLUE)
         board.row_dimensions[number].height = 36
     board.merge_cells("A29:O29")
-    board["A29"] = "Source outcome is separate from work state: a generated workbook may still be blocked or awaiting review. The register does not record live activity or named ownership."
+    board["A29"] = "Source outcome is separate from work state: a generated workbook may still need data or business review. The register does not record live activity or named ownership."
     board["A29"].alignment = Alignment(wrap_text=True)
     board["A29"].font = Font(italic=True, color="44546A")
     board.row_dimensions[29].height = 32
@@ -299,7 +349,7 @@ def _build_progress_board(book: Workbook, tracker, laser_sheet, register: Path) 
         (4, "In progress", [(n, row, "Job Tracker") for n, row in enumerate(job_rows, 2) if row[15] == "In progress"] +
          [(n, row, "LaserScan Inventory") for n, row in enumerate(laser_rows, 2) if row[4] == "In progress"]),
         (7, "Ready for review", [(n, row, "Job Tracker") for n, row in enumerate(job_rows, 2) if row[15] == "Ready for review"]),
-        (10, "Blocked", [(n, row, "Job Tracker") for n, row in enumerate(job_rows, 2) if row[15] == "Blocked"]),
+        (10, "Ready for data follow-up", [(n, row, "Job Tracker") for n, row in enumerate(job_rows, 2) if row[15] == "Ready for data follow-up"]),
         (13, "Not started", [(n, row, "LaserScan Inventory") for n, row in enumerate(laser_rows, 2) if row[4] == "Not started"]),
     )
     for start, state, items in lanes:
@@ -339,6 +389,7 @@ def build_progress_tracker(register: Path, data_root: Path, output: Path) -> Pat
     register, data_root, output = Path(register), Path(data_root), Path(output)
     previous_jobs, previous_lasers = _existing_assignments(output)
     jobs = [row for row in _read_register(register) if _year(row.get("source_workbook") or "") in YEARS]
+    finding_summaries, theme_rows, theme_jobs = _finding_summaries(register.parent.parent / "emma-review")
     lasers = []
     for year in YEARS:
         for file in (data_root / str(year)).rglob("*"):
@@ -411,7 +462,7 @@ def build_progress_tracker(register: Path, data_root: Path, output: Path) -> Pat
     summary.add_chart(laser_chart, "D43")
 
     tracker = book.create_sheet("Job Tracker")
-    tracker.append(("Year", "Source file", "Contract / sheet", "Route", "Status", "Outcome", "Primary cause", "Source rows", "Review items", "Seconds", "Top validation findings", "Next action", "Original workbook", "Output workbook", "Audit workbook", "Work state", "Assigned to", "Suggested owner role"))
+    tracker.append(("Year", "Source file", "Contract / sheet", "Route", "Status", "Outcome", "Primary cause", "Source rows", "Review items", "Seconds", "Top validation findings", "Next action", "Original workbook", "Output workbook", "Audit workbook", "Work state", "Assigned to", "Suggested owner role", "Affected migrated output cells", "Top dependencies / issues"))
     for row in sorted(jobs, key=lambda item: (_year(item.get("source_workbook") or "") or 0, str(item.get("source_workbook") or ""), str(item.get("contract_id") or ""))):
         source = str(row.get("source_workbook") or "")
         status = str(row.get("status") or "")
@@ -419,10 +470,14 @@ def build_progress_tracker(register: Path, data_root: Path, output: Path) -> Pat
         year, filename = _year(source), Path(source).name
         contract = row.get("contract_id") or row.get("source_worksheets") or ""
         route = row.get("migration_route") or "Legacy migration"
-        previous_status, saved_state, saved_owner = previous_jobs.get(_job_key(year, filename, contract, route), (None, None, None))
+        previous_status, previous_outcome, saved_state, saved_owner = previous_jobs.get(_job_key(year, filename, contract, route), (None, None, None, None))
         work_state = saved_state if previous_status == status and saved_state in WORK_STATES else _work_state(status)
-        tracker.append((year, filename, contract, route, status, _category(status), code, row.get("source_rows") or 0, row.get("review_count") or 0, row.get("elapsed_seconds") or 0, _top_target_findings(row), _action(status, code), source, row.get("output_workbook") or "", row.get("audit_workbook") or "", work_state, saved_owner or "Unassigned", _suggested_role(status, code)))
-    _style_table(tracker, [9, 50, 48, 28, 29, 29, 42, 14, 14, 12, 100, 75, 90, 90, 90, 22, 24, 30], status_column=16)
+        if status == "FAILED_VALIDATION" and previous_outcome == "Data or calculation blocker" and work_state == "Blocked":
+            work_state = "Ready for data follow-up"
+        summary_item = finding_summaries.get((str(year or ""), filename, str(contract)), {})
+        top_inputs = "; ".join(f"{name} ({count})" for name, count in summary_item.get("tags", Counter()).most_common(3))
+        tracker.append((year, filename, contract, route, status, _category(status), code, row.get("source_rows") or 0, row.get("review_count") or 0, row.get("elapsed_seconds") or 0, _top_target_findings(row), _action(status, code), source, row.get("output_workbook") or "", row.get("audit_workbook") or "", work_state, saved_owner or "Unassigned", _suggested_role(status, code), len(summary_item.get("cells", ())), top_inputs))
+    _style_table(tracker, [9, 50, 48, 28, 29, 31, 42, 14, 14, 12, 100, 75, 90, 90, 90, 28, 24, 30, 22, 100], status_column=16)
     _add_state_validation(tracker, 16)
     for row in range(2, tracker.max_row + 1):
         for col in (13, 14, 15):
@@ -432,6 +487,28 @@ def build_progress_tracker(register: Path, data_root: Path, output: Path) -> Pat
                 tracker.cell(row, col).style = "Hyperlink"
         tracker.cell(row, 10).number_format = "0.0"
         tracker.cell(row, 11).alignment = Alignment(wrap_text=True, vertical="top")
+
+    followup = book.create_sheet("Data Follow-Up")
+    followup.append(("Priority rank", "Year", "Source file", "Contract / sheet", "Route", "Affected migrated output cells", "Top dependencies / issues (finding rows)", "Next action", "Suggested owner role", "Assigned to", "Original workbook", "Migrated workbook", "Audit workbook"))
+    followup_rows = sorted((row for row in tracker.iter_rows(min_row=2, values_only=True) if row[4] == "FAILED_VALIDATION"),
+                           key=lambda row: (-int(row[18] or 0), int(row[0] or 0), str(row[1] or ""), str(row[2] or "")))
+    for rank, row in enumerate(followup_rows, 1):
+        followup.append((rank, row[0], row[1], row[2], row[3], row[18], row[19], row[11], row[17], row[16], row[12], row[13], row[14]))
+    _style_table(followup, [15, 9, 54, 45, 30, 25, 100, 75, 30, 24, 90, 90, 90])
+    for row in followup.iter_rows(min_row=2):
+        for col in (11, 12, 13):
+            path = row[col - 1].value
+            if path:
+                row[col - 1].hyperlink = Path(path).as_uri()
+                row[col - 1].style = "Hyperlink"
+        row[5].fill = PatternFill("solid", fgColor=STATE_COLORS["Ready for data follow-up"])
+        row[6].alignment = Alignment(wrap_text=True, vertical="top")
+
+    themes = book.create_sheet("Missing Data Themes")
+    themes.append(("Dependency or issue", "Finding rows", "Jobs affected", "Interpretation"))
+    for name, count in theme_rows.most_common():
+        themes.append((name, count, len(theme_jobs[name]), "Counts affected output findings, not distinct missing source cells; one dependency can affect several outputs"))
+    _style_table(themes, [65, 18, 16, 90])
 
     blockers = book.create_sheet("Primary Causes")
     blockers.append(("Cause / status", "Jobs", "Suggested discussion"))

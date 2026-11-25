@@ -3,6 +3,7 @@
 Run: .venv/Scripts/python.exe -m unittest discover -s tests -v
 """
 import ast
+import csv
 import contextlib
 import copy
 import io
@@ -16,7 +17,7 @@ from unittest.mock import patch
 
 from openpyxl import Workbook, load_workbook
 from digdb.target_schema import build_target_column_map
-from digdb.progress_tracker import _top_target_findings, build_progress_tracker
+from digdb.progress_tracker import _finding_summaries, _top_target_findings, build_progress_tracker
 
 ROOT = Path(__file__).resolve().parents[1]
 NOTEBOOK = ROOT / 'src/notebook/digdb_discovery_cleansing_and_migration_sizing_v5_85-full-migration.ipynb'
@@ -519,6 +520,23 @@ class MigrationRegressionTests(unittest.TestCase):
 
 
 class ProgressTrackerTests(unittest.TestCase):
+    def test_data_followup_counts_affected_cells_without_claiming_source_gaps(self):
+        with tempfile.TemporaryDirectory(dir=ROOT) as folder:
+            review = Path(folder) / 'emma-review'
+            review.mkdir()
+            with (review / 'example_migration_findings.csv').open('w', encoding='utf-8', newline='') as stream:
+                writer = csv.DictWriter(stream, fieldnames=('Finding type', 'Year', 'Original file', 'Contract', 'Migrated cell', 'Missing input names', 'Reason'))
+                writer.writeheader()
+                for cell in ('Excavation!CK6', 'Excavation!CK6', 'Excavation!CK7'):
+                    writer.writerow({'Finding type': 'Validation', 'Year': '2025', 'Original file': 'source.xlsm',
+                                     'Contract': '123', 'Migrated cell': cell, 'Missing input names': '',
+                                     'Reason': 'ID/OD identification input missing'})
+            summaries, themes, jobs = _finding_summaries(review)
+            key = ('2025', 'source.xlsm', '123')
+            self.assertEqual(len(summaries[key]['cells']), 2)
+            self.assertEqual(themes['ID/OD identification input'], 3)
+            self.assertEqual(len(jobs['ID/OD identification input']), 1)
+
     def test_tracker_summarizes_target_consistency_cells(self):
         with tempfile.TemporaryDirectory(dir=ROOT) as folder:
             audit = Path(folder) / 'calculation_audit.xlsx'
@@ -560,9 +578,12 @@ class ProgressTrackerTests(unittest.TestCase):
             self.assertEqual(report['Job Tracker'].max_row, 3)
             self.assertEqual(len(report['Executive Summary']._charts), 2)
             self.assertEqual(report.sheetnames[0], 'Progress Board')
-            self.assertEqual(report['Progress Board']['A5'].value, 1)
-            self.assertEqual(report['Progress Board']['J5'].value, 1)
+            self.assertEqual(report['Progress Board']['A5'].value, 2)
+            self.assertEqual(report['Progress Board']['G5'].value, 1)
+            self.assertEqual(report['Progress Board']['J5'].value, 0)
             self.assertEqual(report['Progress Board']['M5'].value, 1)
+            self.assertEqual(report['Data Follow-Up'].max_row, 2)
+            self.assertEqual(report['Job Tracker']['F3'].value, 'Converted - data follow-up')
             self.assertEqual(report['Progress Board']['A33'].hyperlink.location, "'Job Tracker'!A2")
             self.assertTrue(report['Executive Summary']._charts[0].dataLabels.showVal)
             report.close()
@@ -580,7 +601,7 @@ class ProgressTrackerTests(unittest.TestCase):
             self.assertEqual(report['Job Tracker']['Q2'].value, 'Alex')
             self.assertEqual(report['LaserScan Inventory']['E2'].value, 'In progress')
             self.assertEqual(report['LaserScan Inventory']['F2'].value, 'Sam')
-            self.assertEqual(report['Progress Board']['D5'].value, 2)
+            self.assertEqual(report['Progress Board']['D32'].value, 'IN PROGRESS  2')
             report.close()
             source_register = load_workbook(register)
             source_register['Contract Register']['C2'] = 'FAILED_VALIDATION'
@@ -588,8 +609,14 @@ class ProgressTrackerTests(unittest.TestCase):
             source_register.close()
             build_progress_tracker(register, data, output)
             report = load_workbook(output)
-            self.assertEqual(report['Job Tracker']['P2'].value, 'Blocked')
+            self.assertEqual(report['Job Tracker']['P2'].value, 'Ready for data follow-up')
             self.assertEqual(report['Job Tracker']['Q2'].value, 'Alex')
+            report['Job Tracker']['P2'] = 'Blocked'
+            report.save(output)
+            report.close()
+            build_progress_tracker(register, data, output)
+            report = load_workbook(output)
+            self.assertEqual(report['Job Tracker']['P2'].value, 'Blocked')
             report.close()
 
 
