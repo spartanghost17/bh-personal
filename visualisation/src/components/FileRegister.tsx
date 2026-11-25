@@ -28,20 +28,22 @@ import VisibilityOutlinedIcon from '@mui/icons-material/VisibilityOutlined'
 import type { Job } from '../types'
 import { api } from '../api'
 
-type Outcome = 'ALL' | 'Succeeded' | 'Needs approval' | 'Failed' | 'Skipped' | 'In progress'
+type Outcome = 'ALL' | 'Clean' | 'Review' | 'Data follow-up' | 'Technical failure' | 'Skipped' | 'In progress'
 
 function outcomeCategory(status?: string): Exclude<Outcome, 'ALL'> {
-  if (status === 'PASSED') return 'Succeeded'
-  if (status === 'PASSED_WITH_REVIEW') return 'Needs approval'
-  if (status?.startsWith('FAILED')) return 'Failed'
+  if (status === 'PASSED') return 'Clean'
+  if (status === 'PASSED_WITH_REVIEW') return 'Review'
+  if (status === 'FAILED_VALIDATION') return 'Data follow-up'
+  if (status?.startsWith('FAILED')) return 'Technical failure'
   if (status?.startsWith('SKIPPED')) return 'Skipped'
   return 'In progress'
 }
 
 const outcomeColor = (outcome: Exclude<Outcome, 'ALL'>): 'success' | 'warning' | 'error' | 'info' | 'default' => {
-  if (outcome === 'Succeeded') return 'success'
-  if (outcome === 'Needs approval') return 'warning'
-  if (outcome === 'Failed') return 'error'
+  if (outcome === 'Clean') return 'success'
+  if (outcome === 'Review') return 'warning'
+  if (outcome === 'Data follow-up') return 'warning'
+  if (outcome === 'Technical failure') return 'error'
   if (outcome === 'Skipped') return 'info'
   return 'default'
 }
@@ -68,7 +70,7 @@ export default function FileRegister({ jobs, onInspect }: { jobs: Job[]; onInspe
     })
   }, [jobs, outcome, search, cause])
 
-  const tabs: Outcome[] = ['ALL', 'Succeeded', 'Needs approval', 'Failed', 'Skipped']
+  const tabs: Outcome[] = ['ALL', 'Clean', 'Review', 'Data follow-up', 'Technical failure', 'Skipped']
   const downloadBulkHandoff = async () => {
     setBulkDownloading(true)
     setDownloadError('')
@@ -101,6 +103,7 @@ export default function FileRegister({ jobs, onInspect }: { jobs: Job[]; onInspe
           <Stack direction={{ xs: 'column', lg: 'row' }} justifyContent="space-between" gap={1.5} mb={1.5}>
             <Box>
               <Typography variant="h6">File register</Typography>
+              <Typography color="text.secondary" variant="body2">Clean means no recorded findings. Review and Data follow-up still have converted output.</Typography>
               <Typography color="text.secondary" variant="body2">
                 {filtered.length} visible files · original filename retained for discussion and traceability
               </Typography>

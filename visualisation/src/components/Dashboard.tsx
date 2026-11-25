@@ -57,6 +57,8 @@ export default function Dashboard({ summary, jobs, onInspect, view, onViewChange
   }).join(', ')})`
   const largestFailure = Math.max(1, ...failures.map((failure) => failure.value))
   const plannedJobs = summary.statusCounts.PLANNED ?? 0
+  const clean = summary.statusCounts.PASSED ?? 0
+  const convertedOutputs = clean + (summary.statusCounts.PASSED_WITH_REVIEW ?? 0) + (summary.statusCounts.FAILED_VALIDATION ?? 0)
 
   return (
     <Stack spacing={2.5}>
@@ -81,7 +83,7 @@ export default function Dashboard({ summary, jobs, onInspect, view, onViewChange
       {view === 'overview' && <>
       <Grid container spacing={2}>
         <Grid size={{ xs: 12, sm: 6, lg: 3 }}>
-          <MetricCard label="Contracts" value={summary.totalJobs} note={`${summary.migrationJobs} migrations · ${summary.skippedJobs} intentional skips`} />
+          <MetricCard label="Converted outputs" value={convertedOutputs} note={`${summary.migrationJobs} eligible jobs | ${clean} clean without review`} />
         </Grid>
         <Grid size={{ xs: 12, sm: 6, lg: 3 }}>
           <MetricCard label="Rows migrated" value={summary.outputRows.toLocaleString()} note={`${summary.sourceRows.toLocaleString()} accepted source rows`} />
@@ -100,8 +102,8 @@ export default function Dashboard({ summary, jobs, onInspect, view, onViewChange
             <CardContent>
               <Stack direction="row" justifyContent="space-between" alignItems="center">
                 <Box>
-                  <Typography variant="h6">Outcome mix</Typography>
-                  <Typography color="text.secondary" variant="body2">Validation is distinct from technical execution.</Typography>
+                  <Typography variant="h6">Output and validation status</Typography>
+                  <Typography color="text.secondary" variant="body2">Review and validation findings still have converted workbooks. Technical failures are separate.</Typography>
                 </Box>
                 <Chip size="small" label={`${summary.completedJobs}/${summary.totalJobs}`} />
               </Stack>
