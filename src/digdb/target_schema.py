@@ -23,6 +23,22 @@ CALCULATED_COLUMNS = {25, 30, 31, 35, 49, 58, 63, 64, 65, 66, 67, 68, 80, 81, 82
 PERFORMANCE_COLUMNS = {90, 91, 92, 93, 94, 95}
 
 
+def unchanged_ili_carryforwards(values: dict[int, Any]) -> dict[int, tuple[int, Any]]:
+    """Copy reported ILI measurements only when reassessed cells are genuinely blank."""
+    carried: dict[int, tuple[int, Any]] = {}
+    for reassessed, reported in ((73, 54), (74, 59), (75, 60)):
+        source = values.get(reported)
+        if values.get(reassessed) not in (None, "") or source in (None, "") or isinstance(source, bool):
+            continue
+        try:
+            numeric = float(source)
+        except (TypeError, ValueError):
+            continue
+        if numeric == numeric and abs(numeric) != float("inf"):
+            carried[reassessed] = reported, source
+    return carried
+
+
 def _clean(value: Any) -> str:
     return re.sub(r"\s+", " ", str(value or "").replace("\n", " ").strip())
 
@@ -335,8 +351,14 @@ def _worker(job_path: Path) -> None:  # pragma: no cover - exercised with deskto
                 )
 
         valid_pof = {"GC", "PT", "AG", "CG", "PH", "AS", "CS"}
+        carryforwards: list[dict[str, int]] = []
         event("native_calculations_start", rows=len(rows))
         for row in rows:
+            measurements = {column: get(row, column) for column in (54, 59, 60, 73, 74, 75)}
+            for reassessed, (reported, value) in unchanged_ili_carryforwards(measurements).items():
+                if put(row, reassessed, value):
+                    carryforwards.append({"target_row": row, "canonical_col": reassessed,
+                                          "reported_canonical_col": reported})
             nde_orientation = orientation(get(row, 24))
             if nde_orientation is not None:
                 put(row, 25, nde_orientation)
@@ -365,7 +387,7 @@ def _worker(job_path: Path) -> None:  # pragma: no cover - exercised with deskto
                 reported, field = number(get(row, reported_column)), number(get(row, field_column))
                 if reported is not None and field is not None:
                     put(row, output_column, reported - field)
-        event("native_calculations_complete")
+        event("native_calculations_complete", ili_carryforwards=len(carryforwards))
 
         provider_name = book.Name
         if not book.HasVBProject:
@@ -519,6 +541,7 @@ def _worker(job_path: Path) -> None:  # pragma: no cover - exercised with deskto
         result = {
             "events": [json.loads(line) for line in events.read_text(encoding="utf-8").splitlines() if line.strip()],
             "calculation_findings": calculation_findings,
+            "carryforwards": carryforwards,
             "consistency_issues": consistency_issues,
             "canonical_rows": final_rows,
         }

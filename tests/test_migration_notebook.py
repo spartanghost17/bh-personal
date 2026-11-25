@@ -16,7 +16,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from openpyxl import Workbook, load_workbook
-from digdb.target_schema import build_target_column_map
+from digdb.target_schema import build_target_column_map, unchanged_ili_carryforwards
 from digdb.progress_tracker import _finding_summaries, _top_target_findings, build_progress_tracker
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -68,13 +68,24 @@ class MigrationRegressionTests(unittest.TestCase):
         self.assertEqual(record.bindings[69], 60)
         self.assertEqual(record.bindings[36], 32)
 
-    def test_blank_ili_dimensions_are_flagged_without_nde_substitution(self):
-        record = self.stage['contracts']['452055_26B'][0]
+    def test_blank_reassessed_ili_measurements_copy_reported_ili_not_nde(self):
+        base = self.stage['contracts']['452055_26B'][0]
+        values = list(base.values)
+        for col, value in ((54, 45), (59, 120), (60, 40), (71, None), (72, None),
+                           (74, None), (75, None), (36, 900), (37, 800)):
+            values[base.bindings[col]-1] = value
+        record = replace(base, values=tuple(values))
         plan = self.ns['plan_contract']([record], self.authorities)
-        for col in (74,75):
-            self.assertIsNone(plan['writes'][(6,col)]['value'])
-            self.assertTrue(any(r['issue_code']=='REASSESSED_ILI_DIMENSION_MISSING'
-                                and r['target_col']==col for r in plan['reviews']))
+        for reassessed, reported in ((73,54),(74,59),(75,60)):
+            self.assertEqual(plan['writes'][(6,reassessed)]['value'], plan['writes'][(6,reported)]['value'])
+            audit = next(item for item in plan['audit'] if item['target_row']==6 and item['target_col']==reassessed)
+            self.assertEqual(audit['treatment'], 'ILI_REASSESSED_CARRIED_FORWARD')
+        self.assertFalse(any(item['issue_code']=='REASSESSED_ILI_DIMENSION_MISSING' for item in plan['reviews']))
+
+    def test_existing_schema_ili_carryforward_requires_blank_reassessment(self):
+        values = {54: 42.5, 59: 120, 60: 40, 73: None, 74: '', 75: 15}
+        self.assertEqual(unchanged_ili_carryforwards(values), {73:(54,42.5),74:(59,120)})
+        self.assertEqual(unchanged_ili_carryforwards({54:'invalid',59:None,60:0,73:None,74:None,75:None}), {75:(60,0)})
 
     def test_depth_buttons_warn_when_legacy_source_has_only_percentages(self):
         record = self.stage['contracts']['452055_26B'][0]
@@ -270,9 +281,8 @@ class MigrationRegressionTests(unittest.TestCase):
         from openpyxl.utils.datetime import from_excel
         result=self.ns['transform_value']('ili_orientation',from_excel(4.4),'ILI Cluster Orientation',{}, {})
         self.assertEqual(result[0],'04:24')
-        with self.assertRaises(self.ns['MigrationFailure']) as error:
-            self.ns['transform_value']('period',2023,'Period',{}, {})
-        self.assertEqual(error.exception.code,'PERIOD_MONTH_REVIEW_REQUIRED')
+        self.assertEqual(self.ns['transform_value']('period',2023,'Period',{}, {})[:2],
+                         (datetime(2023,1,1),'YEAR_ONLY_PERIOD_JANUARY'))
 
     def test_approved_quarters_map_to_start_months(self):
         for quarter,month in [(1,1),(2,4),(3,7),(4,10)]:
@@ -284,13 +294,13 @@ class MigrationRegressionTests(unittest.TestCase):
         self.assertEqual(plan['writes'][(6,2)]['value'],datetime(2023,10,1))
         self.assertFalse(any(r['issue_code']=='PERIOD_AUTHORITY_CONFLICT' for r in plan['reviews']))
 
-    def test_year_only_or_blank_period_uses_ili_receive_month(self):
+    def test_year_only_uses_reviewable_january_and_blank_uses_ili_receive_month(self):
         fallback=datetime(2024,3,29)
-        self.assertEqual(self.ns['parse_period'](2023,fallback),datetime(2024,3,1))
+        self.assertEqual(self.ns['parse_period'](2023,fallback),datetime(2023,1,1))
         self.assertEqual(self.ns['parse_period'](None,'2021-11-29'),datetime(2021,11,1))
         transformed=self.ns['transform_value']('period',2023,'Period',{}, {}, period_fallback=fallback)
-        self.assertEqual(transformed[0],datetime(2024,3,1))
-        self.assertEqual(transformed[1],'ILI_RECEIVE_DATE_FALLBACK')
+        self.assertEqual(transformed[0],datetime(2023,1,1))
+        self.assertEqual(transformed[1],'YEAR_ONLY_PERIOD_JANUARY')
 
         base = self.stage['contracts']['452055_26B'][0]
         values = list(base.values)
@@ -298,18 +308,27 @@ class MigrationRegressionTests(unittest.TestCase):
         values[base.bindings[11]-1] = datetime(2024, 2, 10)
         values[base.bindings[12]-1] = datetime(2024, 7, 10)
         plan = self.ns['plan_contract']([replace(base, values=tuple(values))], self.authorities)
+        self.assertEqual(plan['writes'][(6,2)]['value'], datetime(2023,1,1))
+        review = next(r for r in plan['reviews'] if r['issue_code']=='PERIOD_YEAR_ONLY_ASSUMED_JANUARY')
+        self.assertIn('January', review['reason'])
+        values[base.bindings[2]-1] = None
+        plan = self.ns['plan_contract']([replace(base, values=tuple(values))], self.authorities)
         self.assertEqual(plan['writes'][(6,2)]['value'], datetime(2024,2,1))
-        review = next(r for r in plan['reviews'] if r['issue_code']=='PERIOD_INFERRED_FROM_ILI_RECEIVE_DATE')
-        self.assertIn('ILI Receive Date', review['reason'])
+        self.assertTrue(any(r['issue_code']=='PERIOD_INFERRED_FROM_ILI_RECEIVE_DATE' for r in plan['reviews']))
 
     def test_ambiguous_periods_are_flagged_and_dates_preserved(self):
-        for value in ('2023 Q1 / 2024 Q2','2023 Q5','not a date','01/02/2023',None,2023):
+        for value in ('2023 Q1 / 2024 Q2','2023 Q5','not a date','01/02/2023',None):
             with self.assertRaises(self.ns['MigrationFailure']):self.ns['parse_period'](value)
         self.assertEqual(self.ns['parse_period']('10-2023'),datetime(2023,10,1))
         self.assertEqual(self.ns['parse_period']('2023-10-18'),datetime(2023,10,18))
         self.assertEqual(self.ns['parse_period'](datetime(2023,10,18)),datetime(2023,10,18))
 
     def test_report_dates_never_depend_on_excel_locale_or_year_cutoff(self):
+        self.assertEqual(self.ns['transform_value']('nde_report_date',None,'NDE Report Date',{}, {})[0], None)
+        base = self.stage['contracts']['452055_26B'][0]
+        headers = list(base.headers)
+        headers[base.bindings[13]-1] = ''
+        self.assertNotIn(13, self.ns['source_bindings'](headers, self.authorities['specs']))
         for value in ('6/30/22','01/02/2023','not a date'):
             with self.assertRaises(self.ns['MigrationFailure']):
                 self.ns['transform_value']('nde_report_date',value,'NDE Report Date',{}, {})
@@ -566,9 +585,9 @@ class ProgressTrackerTests(unittest.TestCase):
             book = Workbook()
             sheet = book.active
             sheet.title = 'Contract Register'
-            sheet.append(('source_workbook', 'contract_id', 'status', 'failure_code', 'notebook_version'))
-            sheet.append((str(other), '451111_20A', 'PASSED', '', '5.96'))
-            sheet.append((str(other), '451111_20B', 'FAILED_VALIDATION', 'PERFORMANCE_OUTPUT_INCOMPLETE', '5.96'))
+            sheet.append(('source_workbook', 'contract_id', 'status', 'failure_code', 'notebook_version', 'output_rows'))
+            sheet.append((str(other), '451111_20A', 'PASSED', '', '5.97', 12))
+            sheet.append((str(other), '451111_20B', 'FAILED_VALIDATION', 'PERFORMANCE_OUTPUT_INCOMPLETE', '5.97', 7))
             book.save(register)
             output = build_progress_tracker(register, data, root / 'john.xlsx')
             report = load_workbook(output)
@@ -577,7 +596,16 @@ class ProgressTrackerTests(unittest.TestCase):
             self.assertEqual(report['LaserScan Inventory'].max_row, 2)
             self.assertEqual(report['Job Tracker'].max_row, 3)
             self.assertEqual(len(report['Executive Summary']._charts), 2)
-            self.assertEqual(report.sheetnames[0], 'Progress Board')
+            self.assertEqual(report.sheetnames[0], 'Meeting Charts')
+            meeting = report['Meeting Charts']
+            self.assertEqual(len(meeting._charts), 3)
+            self.assertEqual([meeting[f'B{row}'].value for row in (5, 6)], [1, 1])
+            self.assertEqual([meeting[f'E{row}'].value for row in (5, 6)], [1, 1])
+            self.assertEqual([meeting[f'H{row}'].value for row in (5, 6)], [0, 19])
+            self.assertEqual(meeting['C32'].value, 0)
+            self.assertEqual(meeting['D33'].value, 1)
+            self.assertTrue(all(chart.dataLabels.showVal for chart in meeting._charts))
+            self.assertEqual(report['File Readiness'].max_row, 3)
             self.assertEqual(report['Progress Board']['A5'].value, 2)
             self.assertEqual(report['Progress Board']['G5'].value, 1)
             self.assertEqual(report['Progress Board']['J5'].value, 0)

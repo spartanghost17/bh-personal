@@ -11,7 +11,7 @@ from datetime import datetime
 from pathlib import Path
 
 from openpyxl import Workbook, load_workbook
-from openpyxl.chart import BarChart, Reference
+from openpyxl.chart import BarChart, PieChart, Reference
 from openpyxl.chart.label import DataLabelList
 from openpyxl.styles import Border, Side
 from openpyxl.worksheet.datavalidation import DataValidation
@@ -45,6 +45,155 @@ STATE_COLORS = {
 def _year(path: str) -> int | None:
     match = re.search(r"[\\/](202[3-5])[\\/]", str(path))
     return int(match.group(1)) if match else None
+
+
+def _is_laserscan(path: Path | str) -> bool:
+    return any(part.casefold().replace("-", "").replace(" ", "").startswith("laserscan")
+               for part in Path(path).parts)
+
+
+def _file_readiness(jobs: list[dict]) -> tuple[str, str]:
+    if not jobs:
+        return "Red", "Not started"
+    statuses = {str(job.get("status") or "") for job in jobs}
+    if statuses == {"SKIPPED_NOT_CORRELATION_SOURCE"}:
+        return "Excluded", "Outside correlation scope"
+    if any(status.startswith("FAILED") for status in statuses):
+        return "Red", "Converted with data follow-up or technical failure"
+    if "PASSED_WITH_REVIEW" in statuses:
+        return "Amber", "Converted; business review pending"
+    if statuses == {"PASSED"}:
+        return "Green", "Converted; no recorded review items"
+    return "Red", "Not yet converted"
+
+
+def _migrated_features(jobs: list[dict]) -> int:
+    return sum(int(job.get("output_rows") or 0) for job in jobs
+               if job.get("status") in {"PASSED", "PASSED_WITH_REVIEW", "FAILED_VALIDATION"})
+
+
+def _source_inventory(data_root: Path, jobs: list[dict]) -> list[dict]:
+    """Count physical workbooks once, even when they contain many contract jobs."""
+    by_path: dict[str, dict] = {}
+    for year in YEARS:
+        for path in (data_root / str(year)).rglob("*"):
+            if path.is_file() and path.suffix.casefold() in {".xlsx", ".xlsm", ".xlsb"} and not path.name.startswith("~$"):
+                resolved = str(path.resolve())
+                by_path[resolved.casefold()] = {"year": year, "path": resolved, "jobs": []}
+    for job in jobs:
+        source = str(job.get("source_workbook") or "")
+        if not source:
+            continue
+        resolved = str(Path(source).resolve())
+        key = resolved.casefold()
+        by_path.setdefault(key, {"year": _year(source), "path": resolved, "jobs": []})["jobs"].append(job)
+    return sorted(by_path.values(), key=lambda item: (item["year"] or 0, item["path"].casefold()))
+
+
+def _build_meeting_charts(book: Workbook, inventory: list[dict], register: Path) -> None:
+    sheet = book.create_sheet("Meeting Charts", 0)
+    sheet.sheet_view.showGridLines = False
+    for column in "ABCDEFGHIJKLMNOP":
+        sheet.column_dimensions[column].width = 15
+    sheet.column_dimensions["A"].width = 26
+    sheet.merge_cells("A1:P1")
+    sheet["A1"] = "DIGDB | File readiness and migrated features"
+    sheet["A1"].font = Font(size=19, bold=True, color=WHITE)
+    sheet["A1"].fill = PatternFill("solid", fgColor=BLUE)
+    sheet.row_dimensions[1].height = 34
+    sheet.merge_cells("A2:P2")
+    sheet["A2"] = ("Latest register: " + datetime.fromtimestamp(register.stat().st_mtime).strftime("%d %b %Y %H:%M")
+                   + " | One source workbook counts as one file; one output data row counts as one feature.")
+    sheet["A2"].font = Font(italic=True, color="44546A")
+    sheet.row_dimensions[2].height = 26
+
+    by_type = {name: [item for item in inventory if _is_laserscan(item["path"]) == (name == "LaserScan")]
+               for name in ("LaserScan", "Non-LaserScan")}
+    for col, value in enumerate(("File type", "Physical files", "Green", "Amber", "Red", "Excluded", "Ready %", "Migrated features", "Jobs"), 1):
+        cell = sheet.cell(4, col, value)
+        cell.fill = PatternFill("solid", fgColor=BLUE)
+        cell.font = Font(color=WHITE, bold=True)
+    for row, name in enumerate(("LaserScan", "Non-LaserScan"), 5):
+        files = by_type[name]
+        counts = Counter(_file_readiness(item["jobs"])[0] for item in files)
+        eligible = sum(counts[color] for color in ("Green", "Amber", "Red"))
+        values = (name, len(files), counts["Green"], counts["Amber"], counts["Red"], counts["Excluded"],
+                  counts["Green"] / eligible if eligible else 0,
+                  sum(_migrated_features(item["jobs"]) for item in files), sum(len(item["jobs"]) for item in files))
+        for col, value in enumerate(values, 1):
+            sheet.cell(row, col, value)
+        sheet.cell(row, 7).number_format = "0.0%"
+    sheet["A8"] = "Green: converted without review | Amber: converted, business review needed | Red: data follow-up, technical issue, or not started."
+    sheet.merge_cells("A8:P8")
+    sheet["A9"] = "Excluded files count in the physical file mix but not the readiness percentage. Feature counts come from register output_rows."
+    sheet.merge_cells("A9:P9")
+    for row in (8, 9):
+        sheet.cell(row, 1).font = Font(italic=True, color="44546A")
+
+    pie = PieChart()
+    pie.title = "Source workbooks by type"
+    pie.add_data(Reference(sheet, min_col=2, min_row=4, max_row=6), titles_from_data=True)
+    pie.set_categories(Reference(sheet, min_col=1, min_row=5, max_row=6))
+    pie.dataLabels = DataLabelList()
+    pie.dataLabels.showVal = True
+    pie.dataLabels.showPercent = True
+    pie.dataLabels.showCatName = True
+    pie.width, pie.height = 15, 9
+    sheet.add_chart(pie, "A12")
+
+    sheet["A30"] = "Readiness by file type"
+    for col, name in enumerate(("File type", "Green", "Amber", "Red"), 1):
+        sheet.cell(31, col, name)
+        sheet.cell(31, col).fill = PatternFill("solid", fgColor=BLUE)
+        sheet.cell(31, col).font = Font(color=WHITE, bold=True)
+    for row, name in enumerate(("LaserScan", "Non-LaserScan"), 32):
+        files = by_type[name]
+        counts = Counter(_file_readiness(item["jobs"])[0] for item in files)
+        denominator = sum(counts[color] for color in ("Green", "Amber", "Red"))
+        sheet.cell(row, 1, name)
+        for col, color in enumerate(("Green", "Amber", "Red"), 2):
+            cell = sheet.cell(row, col, counts[color] / denominator if denominator else 0)
+            cell.number_format = "0.0%"
+    readiness = BarChart()
+    readiness.type = "bar"
+    readiness.grouping = "stacked"
+    readiness.overlap = 100
+    readiness.title = "File readiness by type (%)"
+    readiness.x_axis.title = "Share of eligible files"
+    readiness.add_data(Reference(sheet, min_col=2, max_col=4, min_row=31, max_row=33), titles_from_data=True)
+    readiness.set_categories(Reference(sheet, min_col=1, min_row=32, max_row=33))
+    for series, color in zip(readiness.series, ("70AD47", "FFC000", "E06666")):
+        series.graphicalProperties.solidFill = color
+    _add_labels(readiness)
+    readiness.dataLabels.numFmt = "0%"
+    readiness.width, readiness.height = 19, 10
+    sheet.add_chart(readiness, "I12")
+
+    features = BarChart()
+    features.title = "Migrated feature rows by file type"
+    features.y_axis.title = "Output data rows"
+    features.add_data(Reference(sheet, min_col=8, min_row=4, max_row=6), titles_from_data=True)
+    features.set_categories(Reference(sheet, min_col=1, min_row=5, max_row=6))
+    _add_labels(features)
+    features.width, features.height = 18, 10
+    sheet.add_chart(features, "A36")
+    sheet.freeze_panes = "A4"
+
+
+def _build_file_readiness(book: Workbook, inventory: list[dict]) -> None:
+    sheet = book.create_sheet("File Readiness")
+    sheet.append(("Year", "Type", "Source workbook", "Readiness", "Reason", "Jobs", "Migrated features", "Source path"))
+    for item in inventory:
+        readiness, reason = _file_readiness(item["jobs"])
+        sheet.append((item["year"], "LaserScan" if _is_laserscan(item["path"]) else "Non-LaserScan",
+                      Path(item["path"]).name, readiness, reason, len(item["jobs"]),
+                      _migrated_features(item["jobs"]), item["path"]))
+    _style_table(sheet, [9, 19, 65, 16, 58, 10, 20, 110])
+    for row in sheet.iter_rows(min_row=2):
+        readiness = row[3].value
+        row[3].fill = PatternFill("solid", fgColor={"Green": "D9EAD3", "Amber": "FFF2CC", "Red": "F4CCCC", "Excluded": "D9E2F3"}[readiness])
+        row[7].hyperlink = Path(row[7].value).as_uri()
+        row[7].style = "Hyperlink"
 
 
 def _category(status: str) -> str:
@@ -385,17 +534,19 @@ def _build_progress_board(book: Workbook, tracker, laser_sheet, register: Path) 
 
 
 def build_progress_tracker(register: Path, data_root: Path, output: Path) -> Path:
-    """Report job status separately from an inventory of unstarted LaserScan workbooks."""
+    """Report job status, physical file readiness, and migrated feature counts."""
     register, data_root, output = Path(register), Path(data_root), Path(output)
     previous_jobs, previous_lasers = _existing_assignments(output)
-    jobs = [row for row in _read_register(register) if _year(row.get("source_workbook") or "") in YEARS]
+    all_jobs = [row for row in _read_register(register) if _year(row.get("source_workbook") or "") in YEARS]
+    jobs = [row for row in all_jobs if not _is_laserscan(str(row.get("source_workbook") or ""))]
+    inventory = _source_inventory(data_root, all_jobs)
     finding_summaries, theme_rows, theme_jobs = _finding_summaries(register.parent.parent / "emma-review")
     lasers = []
-    for year in YEARS:
-        for file in (data_root / str(year)).rglob("*"):
-            if file.is_file() and file.suffix.casefold() in {".xlsx", ".xlsm", ".xlsb"} and not file.name.startswith("~$"):
-                if any(part.casefold().replace("-", "").replace(" ", "").startswith("laserscan") for part in file.parts):
-                    lasers.append((year, file.name, str(file), "Not started"))
+    for item in inventory:
+        if _is_laserscan(item["path"]):
+            readiness, _ = _file_readiness(item["jobs"])
+            lasers.append((item["year"], Path(item["path"]).name, item["path"], readiness,
+                           _migrated_features(item["jobs"])))
     lasers.sort()
 
     book = Workbook()
@@ -421,7 +572,9 @@ def build_progress_tracker(register: Path, data_root: Path, output: Path) -> Pat
         summary.cell(index, 2, categories[category])
         summary.cell(index, 2).fill = PatternFill("solid", fgColor=PALETTE[category])
     summary["A14"], summary["B14"] = "LaserScan Excel workbooks", len(lasers)
-    summary["A15"], summary["B15"] = "LaserScan processing", "Not started"
+    laser_readiness = Counter(item[3] for item in lasers)
+    summary["A15"], summary["B15"] = "LaserScan processing", (
+        f"{laser_readiness['Green']} green / {laser_readiness['Amber']} amber / {laser_readiness['Red']} red")
     summary["A17"] = "Status by year (job count)"
     summary["A17"].font = Font(bold=True, size=13)
     category_names = list(PALETTE)
@@ -454,7 +607,7 @@ def build_progress_tracker(register: Path, data_root: Path, output: Path) -> Pat
         summary.cell(row_number, 1, year)
         summary.cell(row_number, 2, laser_counts[year])
     laser_chart = BarChart()
-    laser_chart.title = "LaserScan workbooks awaiting processing"
+    laser_chart.title = "LaserScan source workbooks by year"
     laser_chart.add_data(Reference(summary, min_col=2, min_row=43, max_row=46), titles_from_data=True)
     laser_chart.set_categories(Reference(summary, min_col=1, min_row=44, max_row=46))
     _add_labels(laser_chart)
@@ -525,17 +678,20 @@ def build_progress_tracker(register: Path, data_root: Path, output: Path) -> Pat
     blockers.add_chart(cause_chart, "E2")
 
     laser_sheet = book.create_sheet("LaserScan Inventory")
-    laser_sheet.append(("Year", "Workbook", "Source path", "Status", "Work state", "Assigned to", "Suggested owner role", "Next action"))
+    laser_sheet.append(("Year", "Workbook", "Source path", "Status", "Work state", "Assigned to", "Suggested owner role", "Next action", "Migrated features"))
     for item in lasers:
         saved_state, saved_owner = previous_lasers.get(item[2], (None, None))
-        laser_sheet.append((*item, saved_state if saved_state in WORK_STATES else "Not started", saved_owner or "Unassigned", "Migration team", "Plan LaserScan mapping and run pilot"))
-    _style_table(laser_sheet, [9, 65, 110, 20, 22, 24, 30, 55], status_column=5)
+        state = saved_state if saved_state in WORK_STATES else ("Not started" if item[3] == "Red" and item[4] == 0 else "Ready for review")
+        laser_sheet.append((item[0], item[1], item[2], item[3], state, saved_owner or "Unassigned", "Migration team", "Plan LaserScan mapping and run pilot" if item[4] == 0 else "Review conversion output", item[4]))
+    _style_table(laser_sheet, [9, 65, 110, 20, 22, 24, 30, 55, 20], status_column=5)
     _add_state_validation(laser_sheet, 5)
     for row in range(2, laser_sheet.max_row + 1):
         laser_sheet.cell(row, 3).hyperlink = Path(laser_sheet.cell(row, 3).value).resolve().as_uri()
         laser_sheet.cell(row, 3).style = "Hyperlink"
 
     _build_progress_board(book, tracker, laser_sheet, register)
+    _build_meeting_charts(book, inventory, register)
+    _build_file_readiness(book, inventory)
 
     output.parent.mkdir(parents=True, exist_ok=True)
     temporary = output.with_name(output.stem + ".tmp.xlsx")

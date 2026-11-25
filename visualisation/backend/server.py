@@ -62,10 +62,12 @@ REVIEW_TARGET_COLUMNS = {
     "WELD_ASSOCIATION_REVIEW": 22,
     "PERIOD_INFERRED_FROM_ILI_REPORT_DATE": 2,
     "PERIOD_INFERRED_FROM_ILI_RECEIVE_DATE": 2,
+    "PERIOD_YEAR_ONLY_ASSUMED_JANUARY": 2,
 }
 DATE_FALLBACK_CODES = {
     "PERIOD_INFERRED_FROM_ILI_REPORT_DATE",
     "PERIOD_INFERRED_FROM_ILI_RECEIVE_DATE",
+    "PERIOD_YEAR_ONLY_ASSUMED_JANUARY",
 }
 
 PERFORMANCE_PREREQUISITES = {
@@ -718,6 +720,13 @@ class MigrationRepository:
                         add_required_inputs(row, target_row, [35, 36, 37, 26])
                     elif code in {"EXISTING_RCA_CATEGORY_FALLBACK", "RCA_MAPPING_REVIEW_REQUIRED"}:
                         add_required_inputs(row, target_row, [83, 84])
+                    elif code == "PERIOD_YEAR_ONLY_ASSUMED_JANUARY":
+                        period_source = target_comparison or matching_source
+                        if period_source:
+                            original = export_cell(period_source.get("old_value"))
+                            row["Required inputs and values"] = f"Original Period = {original} (year only)"
+                        row["Reason"] = (f"Year-only Period {export_cell(issue.get('source_value'))} was provisionally "
+                                         f"set to January. Confirm this assumption with Emma; migrated Period is {row['Actual value']}.")
                     elif code == "PERIOD_INFERRED_FROM_ILI_RECEIVE_DATE":
                         receive_comparisons = comparisons_by_target.get((target_row, 11), [])
                         evidence = [item for item in (target_comparison, receive_comparisons[0] if receive_comparisons else None) if item]
@@ -816,7 +825,7 @@ class MigrationRepository:
         guide["A9"].alignment = Alignment(wrap_text=True, vertical="top")
         guide.merge_cells("A9:B11")
         if date_rows:
-            guide["A12"] = "Date Fallbacks lists every Period whose month/year came from ILI Receive Date. It shows both original cells, the expected date and the saved migrated date."
+            guide["A12"] = "Date Fallbacks lists Period dates inferred from a source date or a year-only January assumption. It shows source evidence, the expected date and the saved migrated date."
             guide["A12"].alignment = Alignment(wrap_text=True, vertical="top")
             guide.merge_cells("A12:B13")
 
