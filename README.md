@@ -1,5 +1,7 @@
 # DigDB excavation correlation migration
 
+The John tracker now opens on a **Progress Board** with done, in-progress, review, blocked and LaserScan backlog lanes. Its contract cards link to detail rows. `In progress` starts at zero because the register does not track live human work; `Assigned to` starts as `Unassigned` until a person is named. Edit `Work state` and `Assigned to` in Job Tracker or LaserScan Inventory, then regenerate the tracker to refresh the board. Regeneration preserves those fields. The charts now display numeric value labels. The board is a snapshot, not a live Jira connection.
+
 The workflow entry point is [the complete migration notebook](src/notebook/digdb_discovery_cleansing_and_migration_sizing_v5_85-full-migration.ipynb), now version 5.96. It uses only code bundled in this repository, including the target-schema calculation worker in `src/digdb/target_schema.py`, and does not depend on previous kernel state.
 
 Open it with this project's Python environment, restart the kernel, and run all cells. The default execution mode is `excel`, which generates macro-enabled workbooks, performs persisted validation, and builds `discovery_output/emma-review`. Set `DIGDB_EXECUTION_MODE=plan` only for a dry run; plan output is isolated under `discovery_output/planning` and cannot replace the production register used by the UI. `DIGDB_OUTPUT_ROOT` can select a different output folder. Full migration is enabled; `RUN_MIGRATION_PILOT = True` limits processing to the configured KMI pilot contracts.

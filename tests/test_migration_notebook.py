@@ -559,6 +559,37 @@ class ProgressTrackerTests(unittest.TestCase):
             self.assertEqual(report['LaserScan Inventory'].max_row, 2)
             self.assertEqual(report['Job Tracker'].max_row, 3)
             self.assertEqual(len(report['Executive Summary']._charts), 2)
+            self.assertEqual(report.sheetnames[0], 'Progress Board')
+            self.assertEqual(report['Progress Board']['A5'].value, 1)
+            self.assertEqual(report['Progress Board']['J5'].value, 1)
+            self.assertEqual(report['Progress Board']['M5'].value, 1)
+            self.assertEqual(report['Progress Board']['A33'].hyperlink.location, "'Job Tracker'!A2")
+            self.assertTrue(report['Executive Summary']._charts[0].dataLabels.showVal)
+            report.close()
+
+            report = load_workbook(output)
+            report['Job Tracker']['P2'] = 'In progress'
+            report['Job Tracker']['Q2'] = 'Alex'
+            report['LaserScan Inventory']['E2'] = 'In progress'
+            report['LaserScan Inventory']['F2'] = 'Sam'
+            report.save(output)
+            report.close()
+            build_progress_tracker(register, data, output)
+            report = load_workbook(output)
+            self.assertEqual(report['Job Tracker']['P2'].value, 'In progress')
+            self.assertEqual(report['Job Tracker']['Q2'].value, 'Alex')
+            self.assertEqual(report['LaserScan Inventory']['E2'].value, 'In progress')
+            self.assertEqual(report['LaserScan Inventory']['F2'].value, 'Sam')
+            self.assertEqual(report['Progress Board']['D5'].value, 2)
+            report.close()
+            source_register = load_workbook(register)
+            source_register['Contract Register']['C2'] = 'FAILED_VALIDATION'
+            source_register.save(register)
+            source_register.close()
+            build_progress_tracker(register, data, output)
+            report = load_workbook(output)
+            self.assertEqual(report['Job Tracker']['P2'].value, 'Blocked')
+            self.assertEqual(report['Job Tracker']['Q2'].value, 'Alex')
             report.close()
 
 
