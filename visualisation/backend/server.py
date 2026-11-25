@@ -783,29 +783,37 @@ class MigrationRepository:
             "Failed": PatternFill("solid", fgColor="FFC7CE"),
             "Skipped": PatternFill("solid", fgColor="D9EAF7"),
         }
+        validation_fill = PatternFill("solid", fgColor="FFC7CE")
+        review_fill = PatternFill("solid", fgColor="FFEB9C")
+        link_fill = PatternFill("solid", fgColor="D9EAF7")
+        header_fill = PatternFill("solid", fgColor="1F4E78")
+        finding_columns = {cell.value: cell.column - 1 for cell in findings_sheet[1]}
+        attention_columns = tuple(finding_columns[name] for name in ("Finding type", "Finding code", "Reason"))
+        link_columns = tuple(finding_columns[name] for name in ("Migrated cell", "Migrated row", "Migrated column alias", "Migrated column name"))
+        missing_columns = tuple(finding_columns[name] for name in ("Original cell(s)", "Original row", "Original column alias", "Original column name", "Missing input aliases", "Missing input names"))
+        wrapped_columns = tuple(finding_columns[name] for name in ("Original cell(s)", "Required inputs and values", "Reason"))
+        wrapped_alignment = Alignment(wrap_text=True, vertical="top")
         for sheet in (summary, findings_sheet):
             sheet.freeze_panes = "A2"
             sheet.auto_filter.ref = sheet.dimensions
             for cell in sheet[1]:
                 cell.font = Font(bold=True, color="FFFFFF")
-                cell.fill = PatternFill("solid", fgColor="1F4E78")
-            for row_number in range(2, sheet.max_row + 1):
-                outcome = sheet.cell(row_number, 1).value
+                cell.fill = header_fill
+            for row in sheet.iter_rows(min_row=2):
+                outcome = row[0].value
                 if outcome in fills:
-                    sheet.cell(row_number, 1).fill = fills[outcome]
+                    row[0].fill = fills[outcome]
                 if sheet.title == "Findings":
-                    headers = {cell.value: cell.column for cell in sheet[1]}
-                    finding_type = sheet.cell(row_number, headers["Finding type"]).value
-                    attention_fill = PatternFill("solid", fgColor="FFC7CE" if finding_type == "Validation" else "FFEB9C")
-                    for name in ("Finding type", "Finding code", "Reason"):
-                        sheet.cell(row_number, headers[name]).fill = attention_fill
-                    for name in ("Migrated cell", "Migrated row", "Migrated column alias", "Migrated column name"):
-                        sheet.cell(row_number, headers[name]).fill = PatternFill("solid", fgColor="D9EAF7")
-                    if sheet.cell(row_number, headers["Missing input aliases"]).value:
-                        for name in ("Original cell(s)", "Original row", "Original column alias", "Original column name", "Missing input aliases", "Missing input names"):
-                            sheet.cell(row_number, headers[name]).fill = PatternFill("solid", fgColor="FFC7CE")
-                    for name in ("Original cell(s)", "Required inputs and values", "Reason"):
-                        sheet.cell(row_number, headers[name]).alignment = Alignment(wrap_text=True, vertical="top")
+                    attention_fill = validation_fill if row[finding_columns["Finding type"]].value == "Validation" else review_fill
+                    for column in attention_columns:
+                        row[column].fill = attention_fill
+                    for column in link_columns:
+                        row[column].fill = link_fill
+                    if row[finding_columns["Missing input aliases"]].value:
+                        for column in missing_columns:
+                            row[column].fill = validation_fill
+                    for column in wrapped_columns:
+                        row[column].alignment = wrapped_alignment
             for column_number, header in enumerate(sheet[1], 1):
                 sample_values = [str(sheet.cell(row_number, column_number).value or "") for row_number in range(1, min(sheet.max_row, 200) + 1)]
                 sheet.column_dimensions[get_column_letter(column_number)].width = min(60, max(11, max(map(len, sample_values), default=len(str(header.value))) + 2))
@@ -880,10 +888,12 @@ class MigrationRepository:
             if emma_outcome_slug(job.get("status")) is not None
         )
         used_folders: Counter[tuple[str, str, str, str]] = Counter()
-        for job in jobs:
+        for index, job in enumerate(jobs, 1):
             outcome = emma_outcome_slug(job.get("status"))
             if outcome is None:
                 continue
+            if index == 1 or index % 10 == 0 or index == len(jobs):
+                print(f"[Emma review {index}/{len(jobs)}] {job.get('contract_id') or job.get('source_file')}", flush=True)
             contract = compact_filename(job.get("contract_id") or job.get("source_file"), "unknown-contract")
             type_name = source_type_slug(job.get("source_type"))
             year = str(job.get("source_year") or "unknown-year")
@@ -914,6 +924,7 @@ class MigrationRepository:
             (folder / f"{contract}_migration_findings.csv").write_bytes(csv_bytes)
             xlsx_name = f"{contract}_migration_findings.xlsx"
             (folder / xlsx_name).write_bytes(self._workbook_bytes(self._handoff_workbook([job], rows)))
+        print("[Emma review] Building combined findings workbook", flush=True)
         (staging / "DIGDB_migration_handoff.xlsx").write_bytes(
             self._workbook_bytes(self._handoff_workbook(jobs, all_findings))
         )
