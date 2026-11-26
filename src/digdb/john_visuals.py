@@ -34,9 +34,11 @@ def _page(number: int, title: str, subtitle: str):
     return fig
 
 
-def _footer(fig, text: str):
+def _footer(fig, text: str, snapshot_at: str):
     fig.add_artist(plt.Line2D([.055, .945], [.069, .069], transform=fig.transFigure, color=GRID, lw=1))
     fig.text(.055, .045, text, fontsize=8.5, color=MUTED, va="center")
+    fig.text(.945, .045, f"Snapshot: {snapshot_at}", fontsize=8, color=MUTED,
+             ha="right", va="center")
 
 
 def _metric(fig, x: float, label: str, value: int, detail: str):
@@ -92,7 +94,8 @@ def render_report_images(directory: Path, data: dict) -> list[Path]:
              f"{data['converted_sources']:,} Non-LaserScan source workbooks have been converted into "
              f"{outputs:,} contract files covering {data['features']:,} feature rows.",
              fontsize=10.5, color=NAVY)
-    _footer(fig, "2023–2025 delivery snapshot. Readiness and review outcomes are shown on the next page.")
+    _footer(fig, "2023–2025 delivery snapshot. Readiness and review outcomes are shown on the next page.",
+            data["snapshot_at"])
     first = directory / "01_scope_and_volume.png"
     _save(fig, first)
 
@@ -135,7 +138,8 @@ def render_report_images(directory: Path, data: dict) -> list[Path]:
     counts = (statuses["PASSED"], statuses["PASSED_WITH_REVIEW"], statuses["FAILED_VALIDATION"],
               sum(v for k, v in statuses.items() if k.startswith("FAILED") and k != "FAILED_VALIDATION"))
     _barh(ax, labels, counts, (GREEN, AMBER, RED, BLUE), "Derived output outcomes", "Output files")
-    _footer(fig, "LaserScan conversion awaits the agreed column mapping. Converted files are available for business review.")
+    _footer(fig, "LaserScan conversion awaits the agreed column mapping. Converted files are available for business review.",
+            data["snapshot_at"])
     second = directory / "02_readiness_and_outcomes.png"
     _save(fig, second)
 
@@ -156,7 +160,8 @@ def render_report_images(directory: Path, data: dict) -> list[Path]:
     fig.text(.055, .125,
              f"{data['rows_by_status']['FAILED_VALIDATION']:,} rows belong to output files requiring data follow-up.",
              fontsize=10, color=NAVY)
-    _footer(fig, "Feature rows were written to converted contract files. LaserScan conversion has not started.")
+    _footer(fig, "Feature rows were written to converted contract files. LaserScan conversion has not started.",
+            data["snapshot_at"])
     third = directory / "03_feature_rows.png"
     _save(fig, third)
 
@@ -185,7 +190,8 @@ def render_report_images(directory: Path, data: dict) -> list[Path]:
         fig.text(cols[3], y, action, fontsize=9.5, color=INK, va="center")
     fig.text(.055, .112, "Current focus: review converted outputs and resolve recorded data gaps.",
              fontsize=9.5, color=NAVY)
-    _footer(fig, "Timing for the LaserScan mapping is Emma's estimate. Bulk upload remains an investigation, with owner to confirm.")
+    _footer(fig, "Timing for the LaserScan mapping is Emma's estimate. Bulk upload remains an investigation, with owner to confirm.",
+            data["snapshot_at"])
     fourth = directory / "04_delivery_plan.png"
     _save(fig, fourth)
     return [first, second, third, fourth]

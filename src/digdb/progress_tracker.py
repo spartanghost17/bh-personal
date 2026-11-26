@@ -739,6 +739,7 @@ def build_progress_tracker(register: Path, data_root: Path, output: Path) -> Pat
     by_type = {name: [item for item in inventory if _is_laserscan(item["path"]) == (name == "LaserScan")]
                for name in ("LaserScan", "Non-LaserScan")}
     image_data = {
+        "snapshot_at": datetime.fromtimestamp(register.stat().st_mtime).strftime("%d %b %Y %H:%M"),
         "physical": {name: len(items) for name, items in by_type.items()},
         "converted_sources": sum(any(job.get("status") in {"PASSED", "PASSED_WITH_REVIEW", "FAILED_VALIDATION"}
                                      for job in item["jobs"]) for item in by_type["Non-LaserScan"]),
