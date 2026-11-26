@@ -84,6 +84,17 @@ class MigrationRegressionTests(unittest.TestCase):
         self.assertTrue(all({record.contract_id for record in group['records']} ==
                             {group['contract_id']} for group in groups))
 
+    def test_existing_target_dates_are_calendar_dates_before_excel_write(self):
+        source = ROOT / 'data/2024/Non LaserScan/Kinder Morgan/KMI 2024 Annual Performance_corr_mfl.xlsm'
+        stage = self.ns['extract_source'](source, self.authorities)
+        records = next(group['records'] for group in stage['target_sheets']
+                       if group['contract_id'] == '451177_06B')
+        plan = self.ns['plan_target_schema'](records, self.authorities)
+        self.assertEqual(records[0].values[records[0].bindings[13]-1], 45345)
+        self.assertEqual(plan['writes'][(6, 13)]['value'], datetime(2024, 2, 23))
+        self.assertFalse(any(item['issue_code'] == 'DATE_FORMAT_REVIEW_REQUIRED'
+                             for item in plan['reviews']))
+
     def test_kmi_counts_include_both_sheets(self):
         self.assertEqual(sum(map(len, self.stage['contracts'].values())), 86)
         self.assertEqual(len(self.stage['contracts']['452053_30G']), 6)
