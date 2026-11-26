@@ -88,9 +88,14 @@ def render_report_images(directory: Path, data: dict) -> list[Path]:
     ax = fig.add_axes([.60, .24, .34, .30])
     _barh(ax, types, [data["outputs_by_type"][t] for t in types], [BLUE, NAVY],
           "Converted output workbooks", "Derived Excel files")
-    fig.text(.055, .145, f"{sum(data['jobs'].values()):,} processing jobs in the register; {outputs:,} produced an output and "
-             f"{statuses['SKIPPED_NOT_CORRELATION_SOURCE']:,} were excluded.", fontsize=10.5, color=NAVY)
-    _footer(fig, "A job is one contract or target-schema worksheet. A source workbook can yield several jobs and output files.")
+    fig.text(.055, .145, f"{sum(data['jobs'].values()):,} register entries: {outputs:,} contract outputs and "
+             f"{statuses['SKIPPED_NOT_CORRELATION_SOURCE']:,} excluded source.", fontsize=10.5, color=NAVY)
+    extra_outputs = data["target_schema_jobs"] - data["target_schema_sheets"]
+    fig.text(.055, .112,
+             f"{data['target_schema_sheets']:,} existing-schema worksheets now yield "
+             f"{data['target_schema_jobs']:,} contract outputs (+{extra_outputs:,}); source scope did not grow.",
+             fontsize=9.5, color=MUTED)
+    _footer(fig, "Physical workbooks are counted once. A workbook may contain several PPS contracts and produce several outputs.")
     first = directory / "01_scope_and_volume.png"
     _save(fig, first)
 

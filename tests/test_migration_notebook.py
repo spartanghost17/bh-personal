@@ -95,6 +95,36 @@ class MigrationRegressionTests(unittest.TestCase):
         self.assertFalse(any(item['issue_code'] == 'DATE_FORMAT_REVIEW_REQUIRED'
                              for item in plan['reviews']))
 
+    def test_existing_target_uses_approved_selectable_and_rca_pair(self):
+        source = ROOT / 'data/2024/Non LaserScan/New Correlation/453187_06A_corr_mfl.xlsm'
+        target = self.ns['extract_source'](source, self.authorities)['target_sheets'][0]
+        record = target['records'][0]
+        plan = self.ns['plan_target_schema']([record], self.authorities)
+        self.assertEqual(record.values[record.bindings[18]-1], 'Metal loss')
+        self.assertEqual(plan['writes'][(6, 18)]['value'], 'Metal Loss')
+        self.assertEqual(plan['writes'][(6, 41)]['value'], 'Metal Loss')
+
+        source = ROOT / 'data/2024/Non LaserScan/Kinder Morgan/KMI 2024 Annual Performance_corr_mfl.xlsm'
+        groups = self.ns['extract_source'](source, self.authorities)['target_sheets']
+        records = next(group['records'] for group in groups if group['contract_id'] == '451614_12D')
+        plan = self.ns['plan_target_schema'](records, self.authorities)
+        derived = [(6 + offset, record) for offset, record in enumerate(records)
+                   if record.values[record.bindings[84]-1] == 'TOL'
+                   and record.values[record.bindings[83]-1] in (None, '')]
+        self.assertTrue(derived)
+        self.assertTrue(all(plan['writes'][(row, 83)]['value'] == 'Measurements' for row, _ in derived))
+
+    def test_existing_target_blank_period_uses_ili_receive_date(self):
+        source = ROOT / 'data/2024/Non LaserScan/New Correlation/451252_20A_corr_mfl.xlsm'
+        record = self.ns['extract_source'](source, self.authorities)['target_sheets'][0]['records'][0]
+        values = list(record.values)
+        values[record.bindings[2]-1] = None
+        values[record.bindings[11]-1] = datetime(2024, 4, 19)
+        plan = self.ns['plan_target_schema']([replace(record, values=tuple(values))], self.authorities)
+        self.assertEqual(plan['writes'][(6, 2)]['value'], datetime(2024, 4, 1))
+        self.assertTrue(any(item['issue_code'] == 'PERIOD_INFERRED_FROM_ILI_RECEIVE_DATE'
+                            for item in plan['reviews']))
+
     def test_kmi_counts_include_both_sheets(self):
         self.assertEqual(sum(map(len, self.stage['contracts'].values())), 86)
         self.assertEqual(len(self.stage['contracts']['452053_30G']), 6)
@@ -682,6 +712,15 @@ class ProgressTrackerTests(unittest.TestCase):
             summary = _top_target_findings({'migration_route': 'TARGET_SCHEMA_TEMPLATE_COPY',
                                             'audit_workbook': str(audit)})
             self.assertIn('BV Reassessed length is blank (1 cell)', summary)
+
+    def test_tracker_accepts_empty_template_check_sheet(self):
+        with tempfile.TemporaryDirectory(dir=ROOT) as folder:
+            audit = Path(folder) / 'migration_audit.xlsx'
+            book = Workbook()
+            book.active.title = 'Template Check'
+            book.save(audit)
+            self.assertEqual(_top_target_findings({'migration_route': 'TARGET_SCHEMA_TEMPLATE_COPY',
+                                                   'audit_workbook': str(audit)}), '')
 
     def test_tracker_names_performance_only_target_failure(self):
         with tempfile.TemporaryDirectory(dir=ROOT) as folder:

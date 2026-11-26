@@ -342,7 +342,10 @@ def _top_target_findings(job: dict) -> str:
         book = load_workbook(path, read_only=True, data_only=True)
         try:
             rows = book["Template Check"].iter_rows(values_only=True)
-            headers = [str(value or "") for value in next(rows)]
+            first = next(rows, None)
+            if first is None:
+                return ""
+            headers = [str(value or "") for value in first]
             issues = [dict(zip(headers, row)) for row in rows]
         finally:
             book.close()
@@ -605,7 +608,8 @@ def build_progress_tracker(register: Path, data_root: Path, output: Path) -> Pat
     summary["A2"], summary["B2"] = "Register updated", datetime.fromtimestamp(register.stat().st_mtime).strftime("%d %b %Y %H:%M")
     summary["A3"], summary["B3"] = "Register version", max((str(row.get("notebook_version") or "") for row in jobs), default="Unknown")
     summary["A4"], summary["B4"] = "Scope", "2023–2025 source workbooks only"
-    summary["A5"], summary["B5"] = "Counting rule", "Jobs; a multi-contract target sheet is one job"
+    summary["A5"], summary["B5"] = "Counting rule", "Physical files and per-contract outputs are separate counts"
+    summary["A6"], summary["B6"] = "Non-LaserScan source workbooks", sum(not _is_laserscan(item["path"]) for item in inventory)
     categories = Counter(_category(str(row.get("status") or "")) for row in jobs)
     summary["A7"], summary["B7"] = "Non-LaserScan jobs in register", len(jobs)
     for index, category in enumerate(PALETTE, 8):
@@ -737,6 +741,9 @@ def build_progress_tracker(register: Path, data_root: Path, output: Path) -> Pat
     image_data = {
         "physical": {name: len(items) for name, items in by_type.items()},
         "jobs": {name: sum(len(item["jobs"]) for item in items) for name, items in by_type.items()},
+        "target_schema_jobs": sum(row.get("migration_route") == "TARGET_SCHEMA_TEMPLATE_COPY" for row in jobs),
+        "target_schema_sheets": len({(str(row.get("source_workbook") or ""), str(row.get("source_worksheets") or ""))
+                                     for row in jobs if row.get("migration_route") == "TARGET_SCHEMA_TEMPLATE_COPY"}),
         "outputs_by_type": {name: sum(job.get("status") in {"PASSED", "PASSED_WITH_REVIEW", "FAILED_VALIDATION"}
                                       for item in items for job in item["jobs"])
                             for name, items in by_type.items()},
