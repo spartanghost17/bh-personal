@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import os
 import re
 from collections import Counter
 from datetime import datetime
@@ -12,7 +13,6 @@ from pathlib import Path
 
 from openpyxl import Workbook, load_workbook
 from openpyxl.drawing.image import Image as ExcelImage
-from openpyxl.styles import Border, Side
 from openpyxl.worksheet.datavalidation import DataValidation
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
@@ -55,6 +55,37 @@ def _source_key(path: Path | str) -> str:
         if part in {str(year) for year in YEARS}:
             return "/".join(p.casefold() for p in parts[index:])
     return str(path).replace("\\", "/").casefold()
+
+
+def _report_file_link(cell, path: Path | str, report_dir: Path) -> None:
+    """Write a portable path and Excel hyperlink relative to the report workbook."""
+    source = Path(str(path))
+    if not source.is_absolute() and not source.is_file():
+        source = report_dir / source
+    if not source.is_file():
+        cell.value = str(path)
+        return
+    try:
+        target = Path(os.path.relpath(source.resolve(), report_dir.resolve())).as_posix()
+    except ValueError:  # Different drives cannot have a relative Windows path.
+        target = source.resolve().as_uri()
+    cell.value = target
+    cell.hyperlink = Hyperlink(ref=cell.coordinate, target=target, tooltip="Open file")
+    cell.style = "Hyperlink"
+
+
+def _local_output_path(value: Path | str, project_root: Path) -> Path:
+    """Locate an output after a report/register is moved to another laptop."""
+    path = Path(str(value))
+    if path.is_file():
+        return path
+    parts = path.parts
+    for index, part in enumerate(parts):
+        if part.casefold() == "discovery_output":
+            candidate = project_root.joinpath(*parts[index:])
+            if candidate.is_file():
+                return candidate
+    return path
 
 
 def _is_laserscan(path: Path | str) -> bool:
@@ -120,7 +151,7 @@ def _build_meeting_charts(book: Workbook, inventory: list[dict], register: Path,
 
     by_type = {name: [item for item in inventory if _is_laserscan(item["path"]) == (name == "LaserScan")]
                for name in ("LaserScan", "Non-LaserScan")}
-    for col, value in enumerate(("File type", "Physical files", "Green", "Amber", "Red", "Excluded", "Ready %", "Migrated features", "Jobs"), 1):
+    for col, value in enumerate(("File type", "Physical files", "Green", "Amber", "Red", "Excluded", "Ready %", "Migrated rows", "Jobs", "Derived outputs"), 1):
         cell = sheet.cell(4, col, value)
         cell.fill = PatternFill("solid", fgColor=BLUE)
         cell.font = Font(color=WHITE, bold=True)
@@ -130,33 +161,35 @@ def _build_meeting_charts(book: Workbook, inventory: list[dict], register: Path,
         eligible = sum(counts[color] for color in ("Green", "Amber", "Red"))
         values = (name, len(files), counts["Green"], counts["Amber"], counts["Red"], counts["Excluded"],
                   counts["Green"] / eligible if eligible else 0,
-                  sum(_migrated_features(item["jobs"]) for item in files), sum(len(item["jobs"]) for item in files))
+                  sum(_migrated_features(item["jobs"]) for item in files), sum(len(item["jobs"]) for item in files),
+                  sum(job.get("status") in {"PASSED", "PASSED_WITH_REVIEW", "FAILED_VALIDATION"}
+                      for item in files for job in item["jobs"]))
         for col, value in enumerate(values, 1):
             sheet.cell(row, col, value)
         sheet.cell(row, 7).number_format = "0.0%"
-    sheet["A8"] = "Green: converted without review | Amber: converted, business review needed | Red: data follow-up, technical issue, or not started."
+    sheet["A8"] = "Green: accepted | Amber: business review | Red: data follow-up, technical issue, or not started."
     sheet.merge_cells("A8:P8")
-    sheet["A9"] = "Excluded files count in the physical file mix but not the readiness percentage. Feature counts come from register output_rows."
+    sheet["A9"] = "A job is one contract or target worksheet. Each converted job produces one derived output workbook. Migrated rows come from output_rows."
     sheet.merge_cells("A9:P9")
     for row in (8, 9):
         sheet.cell(row, 1).font = Font(italic=True, color="44546A")
 
-    sheet["A10"] = "Presentation images are also saved beside this workbook in john_report_assets."
+    sheet["A10"] = "Four images for John's report are also saved beside this workbook in john_report_assets."
     sheet.merge_cells("A10:P10")
     sheet["A10"].font = Font(italic=True, color="44546A")
-    for row, path in zip((12, 46, 80), images):
+    for row, path in zip((12, 46, 80, 114), images):
         picture = ExcelImage(str(path))
         picture.width = 1120
-        picture.height = 640
+        picture.height = 630
         sheet.add_image(picture, f"A{row}")
     sheet.print_options.horizontalCentered = True
     sheet.sheet_properties.pageSetUpPr.fitToPage = True
     sheet.page_setup.fitToWidth = 1
-    sheet.page_setup.fitToHeight = 3
+    sheet.page_setup.fitToHeight = 4
     sheet.freeze_panes = "A4"
 
 
-def _build_file_readiness(book: Workbook, inventory: list[dict]) -> None:
+def _build_file_readiness(book: Workbook, inventory: list[dict], report_dir: Path) -> None:
     sheet = book.create_sheet("File Readiness")
     sheet.append(("Year", "Type", "Source workbook", "Readiness", "Reason", "Jobs", "Migrated features", "Source path"))
     for item in inventory:
@@ -168,8 +201,7 @@ def _build_file_readiness(book: Workbook, inventory: list[dict]) -> None:
     for row in sheet.iter_rows(min_row=2):
         readiness = row[3].value
         row[3].fill = PatternFill("solid", fgColor={"Green": "D9EAD3", "Amber": "FFF2CC", "Red": "F4CCCC", "Excluded": "D9E2F3"}[readiness])
-        row[7].hyperlink = Path(row[7].value).as_uri()
-        row[7].style = "Hyperlink"
+        _report_file_link(row[7], row[7].value, report_dir)
 
 
 def _category(status: str) -> str:
@@ -250,7 +282,7 @@ def _existing_assignments(path: Path) -> tuple[dict, dict]:
                 header = {name: index for index, name in enumerate(next(rows, ())) if name}
                 if all(name in header for name in ("Source path", "Work state", "Assigned to")):
                     for row in rows:
-                        lasers[str(row[header["Source path"]] or "")] = (row[header["Work state"]], row[header["Assigned to"]])
+                        lasers[_source_key(str(row[header["Source path"]] or ""))] = (row[header["Work state"]], row[header["Assigned to"]])
             return jobs, lasers
         finally:
             book.close()
@@ -380,143 +412,122 @@ def _style_table(sheet, widths: list[int], *, status_column: int | None = None) 
                 row[status_column - 1].fill = PatternFill("solid", fgColor=PALETTE.get(category, STATE_COLORS.get(category)))
 
 
-def _build_progress_board(book: Workbook, tracker, laser_sheet, register: Path) -> None:
-    """A meeting-ready snapshot; source outcomes and manual assignments stay distinct."""
-    board = book.create_sheet("Progress Board", 0)
+def _build_progress_kanban(book: Workbook, tracker, laser_sheet, register: Path,
+                           migrated_rows: int) -> None:
+    """Show completed work, live assignments and next actions on one sheet."""
+    board = book.create_sheet("Progress Kanban", 0)
     board.sheet_view.showGridLines = False
     for col in range(1, 16):
         board.column_dimensions[get_column_letter(col)].width = 15
-    board.row_dimensions[1].height = 34
     board.merge_cells("A1:O1")
-    board["A1"] = "DIGDB | Conversion progress and data follow-up"
-    board["A1"].font = Font(size=20, bold=True, color=WHITE)
+    board["A1"] = "DIGDB | Progress and ownership"
     board["A1"].fill = PatternFill("solid", fgColor=BLUE)
+    board["A1"].font = Font(size=18, bold=True, color=WHITE)
+    board.row_dimensions[1].height = 32
     board.merge_cells("A2:O2")
-    board["A2"] = ("Snapshot from the master register, "
-                   + datetime.fromtimestamp(register.stat().st_mtime).strftime("%d %b %Y %H:%M")
-                   + ". Counts are jobs except the LaserScan card, which counts source workbooks.")
-    board["A2"].font = Font(color="44546A", italic=True)
-    board.row_dimensions[2].height = 25
+    board["A2"] = ("Snapshot from " + datetime.fromtimestamp(register.stat().st_mtime).strftime("%d %b %Y %H:%M")
+                   + " | Work states and named owners are editable in Job Tracker and LaserScan Inventory.")
+    board["A2"].font = Font(italic=True, color="44546A")
+    board.row_dimensions[2].height = 24
 
     job_rows = list(tracker.iter_rows(min_row=2, values_only=True))
     laser_rows = list(laser_sheet.iter_rows(min_row=2, values_only=True))
-    job_states = Counter(str(row[15] or "") for row in job_rows)
-    laser_states = Counter(str(row[4] or "") for row in laser_rows)
-    unassigned = sum(row[16] in (None, "", "Unassigned") for row in job_rows) + sum(
-        row[5] in (None, "", "Unassigned") for row in laser_rows)
-    technical = sum(str(row[4] or "").startswith("FAILED_TECHNICAL") for row in job_rows)
-    converted = sum(row[4] in ("PASSED", "PASSED_WITH_REVIEW", "FAILED_VALIDATION") for row in job_rows)
-    target_updates = sum(row[3] == "TARGET_SCHEMA_CALCULATION_ONLY" and row[4] in ("PASSED", "PASSED_WITH_REVIEW", "FAILED_VALIDATION") for row in job_rows)
-    legacy_conversions = converted - target_updates
-
-    cards = (
-        (1, "OUTPUTS PRODUCED", converted, "Converted Non-LaserScan jobs with an output", "Emma/Simon", "Hand off converted workbooks" , "D9EAD3"),
-        (4, "BUSINESS REVIEW", sum(row[4] == "PASSED_WITH_REVIEW" for row in job_rows), "Converted; review items remain", "Emma / business reviewer", "Decide documented exceptions", "FFF2CC"),
-        (7, "DATA FOLLOW-UP", sum(row[4] == "FAILED_VALIDATION" for row in job_rows), "Converted; inputs or rules need attention", "Source data owner + Emma", "Use ranked Data Follow-Up sheet", "FCE4D6"),
-        (10, "TECHNICAL FAILURES", technical, "Conversion or automation failures", "Emma/Simon", "Investigate and rerun if any appear", "F4CCCC"),
-        (13, "LASERSCAN BACKLOG", laser_states["Not started"], "Source workbooks not yet processed", "Emma/Simon", "Plan mapping and pilot", "E7E6E6"),
+    outputs = sum(row[4] in ("PASSED", "PASSED_WITH_REVIEW", "FAILED_VALIDATION") for row in job_rows)
+    features = migrated_rows
+    reviews = sum(row[4] == "PASSED_WITH_REVIEW" for row in job_rows)
+    followups = sum(row[4] == "FAILED_VALIDATION" for row in job_rows)
+    laser_backlog = sum(row[4] == "Not started" for row in laser_rows)
+    metrics = (
+        (1, "DERIVED OUTPUT FILES", outputs, "Converted jobs"),
+        (4, "MIGRATED FEATURE ROWS", features, "Rows in outputs"),
+        (7, "BUSINESS REVIEW", reviews, "Outputs needing decisions"),
+        (10, "DATA FOLLOW-UP", followups, "Outputs with findings"),
+        (13, "LASERSCAN BACKLOG", laser_backlog, "Physical workbooks"),
     )
-    for start, title, count, detail, role, next_step, color in cards:
-        end = start + 2
-        a, b = get_column_letter(start), get_column_letter(end)
-        for r1, r2, value, size in ((4, 4, title, 11), (5, 7, count, 30),
-                                    (8, 10, detail, 12), (11, 12, f"Next: {next_step}", 10),
-                                    (13, 14, f"Suggested: {role}", 10)):
+    for start, title, count, detail in metrics:
+        a, b = get_column_letter(start), get_column_letter(start + 2)
+        for r1, r2, value, size in ((4, 4, title, 10), (5, 6, count, 26), (7, 7, detail, 10)):
             board.merge_cells(f"{a}{r1}:{b}{r2}")
             cell = board[f"{a}{r1}"]
             cell.value = value
-            cell.fill = PatternFill("solid", fgColor=color)
-            cell.font = Font(bold=r1 <= 7, size=size, color=BLUE)
+            cell.font = Font(size=size, bold=r1 != 7, color=BLUE)
+            cell.fill = PatternFill("solid", fgColor="F1F4F7")
             cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
-            cell.border = Border(bottom=Side(style="thin", color="FFFFFF"))
-    for row in range(4, 15):
-        board.row_dimensions[row].height = 20
+    for row in range(4, 8):
+        board.row_dimensions[row].height = 22
+    board.merge_cells("A9:O9")
+    board["A9"] = "KANBAN | First four items in each lane; the full queue is filterable in the detail sheets"
+    board["A9"].font = Font(bold=True, color=BLUE, size=12)
+    board.row_dimensions[9].height = 25
 
-    board.merge_cells("A16:O16")
-    board["A16"] = (f"Produced: {converted}/{converted + technical} eligible jobs"
-                     f"  |  Legacy conversions: {legacy_conversions}  |  Existing-schema calculation updates: {target_updates}"
-                     f"  |  Excluded source: {job_states['Excluded']}  |  Named owners unassigned: {unassigned}")
-    board["A16"].font = Font(bold=True, color=WHITE)
-    board["A16"].fill = PatternFill("solid", fgColor=BLUE)
-    board.row_dimensions[16].height = 25
-    board.merge_cells("A17:O17")
-    board["A17"] = "Data follow-up is not a failed conversion. For missing-data priorities, use Data Follow-Up and Missing Data Themes. Work state and Assigned to are editable in the detail sheets; regenerate to refresh this board."
-    board["A17"].alignment = Alignment(wrap_text=True, vertical="center")
-    board["A17"].font = Font(color="44546A", italic=True)
-    board.row_dimensions[17].height = 30
-
-    board.append([])  # Keep the work queue visually separate from the cards.
-    headers = ("Stage", "Items", "What needs to happen", "Suggested handoff", "Named owner")
-    spans = ((1, 3), (4, 4), (5, 9), (10, 12), (13, 15))
-    for (start, end), label in zip(spans, headers):
-        a, b = get_column_letter(start), get_column_letter(end)
-        board.merge_cells(f"{a}20:{b}20")
-        cell = board.cell(20, start, label)
-        cell.fill = PatternFill("solid", fgColor=BLUE)
-        cell.font = Font(color=WHITE, bold=True)
-    queue = (
-        ("Converted", converted, "Converted output available; acceptance and data review are separate", "Emma/Simon"),
-        ("Business review", sum(row[4] == "PASSED_WITH_REVIEW" for row in job_rows), "Resolve audit review items and decide acceptance", "Emma / business reviewer"),
-        ("Data follow-up: legacy", sum(row[6] == "PERFORMANCE_OUTPUT_INCOMPLETE" for row in job_rows), "Provide missing performance inputs or agree exceptions", "Source data owner + Emma"),
-        ("Data follow-up: existing schema", sum(row[6] == "TARGET_SCHEMA_CONSISTENCY_FAILURE" for row in job_rows), "Review reassessed dimensions, ID/OD and RCA inputs", "Source data owner + Emma"),
-        ("Confirmed in progress", job_states["In progress"] + laser_states["In progress"], "Continue assigned work; the register does not track live activity", "Assigned owner"),
-        ("LaserScan backlog", laser_states["Not started"], "Plan source mapping and first pilot", "Emma/Simon"),
-        ("Excluded", job_states["Excluded"], "Confirm this file is outside correlation scope", "Emma/Simon"),
+    lanes = (
+        (1, "DONE", [(n, row, "Job Tracker") for n, row in enumerate(job_rows, 2) if row[15] == "Done"], "D9EAD3"),
+        (4, "IN PROGRESS", [(n, row, "Job Tracker") for n, row in enumerate(job_rows, 2) if row[15] == "In progress"]
+         + [(n, row, "LaserScan Inventory") for n, row in enumerate(laser_rows, 2) if row[4] == "In progress"], "DCEAF6"),
+        (7, "READY FOR REVIEW", [(n, row, "Job Tracker") for n, row in enumerate(job_rows, 2) if row[15] == "Ready for review"], "FFF2CC"),
+        (10, "DATA FOLLOW-UP", [(n, row, "Job Tracker") for n, row in enumerate(job_rows, 2) if row[15] == "Ready for data follow-up"], "FCE4D6"),
+        (13, "NOT STARTED", [(n, row, "LaserScan Inventory") for n, row in enumerate(laser_rows, 2) if row[4] == "Not started"], "E7E6E6"),
     )
-    for number, (stage, count, action, role) in enumerate(queue, 21):
-        values = (stage, count, action, role, "See detail sheets")
+    for start, title, items, color in lanes:
+        a, b = get_column_letter(start), get_column_letter(start + 2)
+        board.merge_cells(f"{a}10:{b}10")
+        header = board[f"{a}10"]
+        header.value = f"{title}  |  {len(items)}"
+        header.fill = PatternFill("solid", fgColor=color)
+        header.font = Font(bold=True, color=BLUE)
+        header.alignment = Alignment(vertical="center")
+        for slot, (detail_row, item, sheet_name) in enumerate(items[:4], 11):
+            board.merge_cells(f"{a}{slot}:{b}{slot}")
+            cell = board[f"{a}{slot}"]
+            if sheet_name == "Job Tracker":
+                name = f"{item[0]} / {str(item[2] or item[1])[:25]}"
+                reason = str(item[6] or item[5] or "Converted")[:37]
+                owner = item[16] if item[16] not in (None, "", "Unassigned") else item[17]
+            else:
+                name = f"{item[0]} / {str(item[1])[:28]}"
+                reason = "LaserScan mapping pending"
+                owner = item[5] if item[5] not in (None, "", "Unassigned") else item[6]
+            cell.value = f"{name}\n{reason}\nOwner: {owner}"
+            cell.fill = PatternFill("solid", fgColor="F8FAFC")
+            cell.font = Font(color=BLUE, size=10)
+            cell.alignment = Alignment(vertical="center", wrap_text=True)
+            cell.hyperlink = Hyperlink(ref=cell.coordinate, location=f"'{sheet_name}'!A{detail_row}", tooltip="Open detail row")
+        board.merge_cells(f"{a}15:{b}15")
+        board[f"{a}15"] = (f"+ {len(items) - 4} more in detail sheet" if len(items) > 4
+                            else "No additional items")
+        board[f"{a}15"].font = Font(color="66788A", italic=True, size=9)
+    board.row_dimensions[10].height = 28
+    for row in range(11, 15):
+        board.row_dimensions[row].height = 56
+
+    board.merge_cells("A17:O17")
+    board["A17"] = "NEXT ACTIONS | Timing and ownership"
+    board["A17"].font = Font(size=12, bold=True, color=BLUE)
+    spans = ((1, 3), (4, 6), (7, 9), (10, 12), (13, 15))
+    for (start, end), label in zip(spans, ("Action", "State", "Suggested owner", "Timing", "Dependency / decision")):
+        a, b = get_column_letter(start), get_column_letter(end)
+        board.merge_cells(f"{a}18:{b}18")
+        cell = board[f"{a}18"]
+        cell.value = label
+        cell.fill = PatternFill("solid", fgColor=BLUE)
+        cell.font = Font(bold=True, color=WHITE)
+    actions = (
+        ("Review converted outputs", "Ready for review", "Emma/Simon", "Now", f"{reviews} output files need business decisions"),
+        ("Resolve data findings", "Data follow-up", "Emma/Simon + owners", "Now", f"{followups} output files have validation findings"),
+        ("LaserScan column mapping", "Waiting for mapping", "Emma", "Midweek of 30 Nov 2026", "Emma's estimate; needed before script build"),
+        ("LaserScan script and pilot", "Not started", "Emma/Simon", "After mapping arrives", f"{laser_backlog} physical files await a pilot"),
+        ("Bulk backend upload", "Investigation", "Owner to confirm", "To schedule", "Assess bulk upload script and backend interface"),
+    )
+    for row, values in enumerate(actions, 19):
         for (start, end), value in zip(spans, values):
             a, b = get_column_letter(start), get_column_letter(end)
-            board.merge_cells(f"{a}{number}:{b}{number}")
-            cell = board.cell(number, start, value)
+            board.merge_cells(f"{a}{row}:{b}{row}")
+            cell = board[f"{a}{row}"]
+            cell.value = value
+            cell.fill = PatternFill("solid", fgColor="F4F7FA" if row % 2 else WHITE)
             cell.alignment = Alignment(wrap_text=True, vertical="center")
-            cell.fill = PatternFill("solid", fgColor="F2F5F9" if number % 2 else WHITE)
-            if start == 4:
-                cell.font = Font(bold=True, color=BLUE)
-        board.row_dimensions[number].height = 36
-    board.merge_cells("A29:O29")
-    board["A29"] = "Source outcome is separate from work state: a generated workbook may still need data or business review. The register does not record live activity or named ownership."
-    board["A29"].alignment = Alignment(wrap_text=True)
-    board["A29"].font = Font(italic=True, color="44546A")
-    board.row_dimensions[29].height = 32
-    board.merge_cells("A31:O31")
-    board["A31"] = "First five items in each lane | click a card to open its detail row"
-    board["A31"].font = Font(bold=True, size=13, color=BLUE)
-    lanes = (
-        (1, "Done", [(n, row, "Job Tracker") for n, row in enumerate(job_rows, 2) if row[15] == "Done"]),
-        (4, "In progress", [(n, row, "Job Tracker") for n, row in enumerate(job_rows, 2) if row[15] == "In progress"] +
-         [(n, row, "LaserScan Inventory") for n, row in enumerate(laser_rows, 2) if row[4] == "In progress"]),
-        (7, "Ready for review", [(n, row, "Job Tracker") for n, row in enumerate(job_rows, 2) if row[15] == "Ready for review"]),
-        (10, "Ready for data follow-up", [(n, row, "Job Tracker") for n, row in enumerate(job_rows, 2) if row[15] == "Ready for data follow-up"]),
-        (13, "Not started", [(n, row, "LaserScan Inventory") for n, row in enumerate(laser_rows, 2) if row[4] == "Not started"]),
-    )
-    for start, state, items in lanes:
-        a, b = get_column_letter(start), get_column_letter(start + 2)
-        board.merge_cells(f"{a}32:{b}32")
-        board[f"{a}32"] = f"{state.upper()}  {len(items)}"
-        board[f"{a}32"].fill = PatternFill("solid", fgColor=STATE_COLORS[state])
-        board[f"{a}32"].font = Font(bold=True, color=BLUE)
-        for row_number, (detail_row, item, sheet_name) in enumerate(items[:5], 33):
-            board.merge_cells(f"{a}{row_number}:{b}{row_number}")
-            cell = board[f"{a}{row_number}"]
-            if sheet_name == "Job Tracker":
-                title = f"{item[0]} / {item[2]}"
-                cause = item[6] or item[4]
-                owner = item[16]
-            else:
-                title, cause, owner = f"{item[0]} / {item[1]}", "LaserScan pilot pending", item[5]
-            cell.value = f"{title}\n{cause}\nOwner: {owner}"
-            cell.fill = PatternFill("solid", fgColor="F2F5F9")
-            cell.font = Font(color="0563C1", size=10)
-            cell.alignment = Alignment(wrap_text=True, vertical="center")
-            cell.hyperlink = Hyperlink(ref=cell.coordinate, location=f"'{sheet_name}'!A{detail_row}", tooltip="Open detail row")
-        board.merge_cells(f"{a}38:{b}38")
-        board[f"{a}38"] = f"{max(0, len(items) - 5)} more in detail sheets"
-        board[f"{a}38"].font = Font(italic=True, color="44546A")
-    for row in range(33, 38):
-        board.row_dimensions[row].height = 52
-    board.freeze_panes = "A4"
-    board.print_options.horizontalCentered = True
+        board.row_dimensions[row].height = 36
+    board.freeze_panes = "A10"
     board.sheet_properties.pageSetUpPr.fitToPage = True
     board.page_setup.fitToWidth = 1
     board.page_setup.fitToHeight = 1
@@ -529,6 +540,7 @@ def build_progress_tracker(register: Path, data_root: Path, output: Path) -> Pat
     all_jobs = [row for row in _read_register(register) if _year(row.get("source_workbook") or "") in YEARS]
     jobs = [row for row in all_jobs if not _is_laserscan(str(row.get("source_workbook") or ""))]
     inventory = _source_inventory(data_root, all_jobs)
+    local_sources = {_source_key(item["path"]): item["path"] for item in inventory}
     finding_summaries, theme_rows, theme_jobs = _finding_summaries(register.parent.parent / "emma-review")
     lasers = []
     for item in inventory:
@@ -587,10 +599,34 @@ def build_progress_tracker(register: Path, data_root: Path, output: Path) -> Pat
         summary.cell(row_number, 1, year)
         summary.cell(row_number, 2, laser_counts[year])
 
+    summary["A32"] = "Migrated feature rows by source year"
+    summary["D32"] = "Feature rows by output outcome"
+    for address in ("A32", "D32"):
+        summary[address].font = Font(size=12, bold=True, color=BLUE)
+    for cell, value in (("A33", "Year"), ("B33", "Rows"), ("D33", "Outcome"), ("E33", "Rows")):
+        summary[cell] = value
+        summary[cell].fill = PatternFill("solid", fgColor=BLUE)
+        summary[cell].font = Font(bold=True, color=WHITE)
+    converted_statuses = {"PASSED", "PASSED_WITH_REVIEW", "FAILED_VALIDATION"}
+    for row_number, year in enumerate(YEARS, 34):
+        summary.cell(row_number, 1, year)
+        summary.cell(row_number, 2, sum(int(job.get("output_rows") or 0) for job in all_jobs
+                                        if _year(job.get("source_workbook") or "") == year
+                                        and job.get("status") in converted_statuses))
+    for row_number, (label, status) in enumerate((("Accepted", "PASSED"),
+                                                   ("Business review", "PASSED_WITH_REVIEW"),
+                                                   ("Data follow-up", "FAILED_VALIDATION")), 34):
+        summary.cell(row_number, 4, label)
+        summary.cell(row_number, 5, sum(int(job.get("output_rows") or 0) for job in all_jobs
+                                        if job.get("status") == status))
+    summary["A38"] = "Rows in an output with findings are migrated rows; they are not all necessarily defective."
+    summary["A38"].font = Font(italic=True, color="44546A")
+
     tracker = book.create_sheet("Job Tracker")
     tracker.append(("Year", "Source file", "Contract / sheet", "Route", "Status", "Outcome", "Primary cause", "Source rows", "Review items", "Seconds", "Top validation findings", "Next action", "Original workbook", "Output workbook", "Audit workbook", "Work state", "Assigned to", "Suggested owner role", "Affected migrated output cells", "Top dependencies / issues"))
     for row in sorted(jobs, key=lambda item: (_year(item.get("source_workbook") or "") or 0, str(item.get("source_workbook") or ""), str(item.get("contract_id") or ""))):
-        source = str(row.get("source_workbook") or "")
+        recorded_source = str(row.get("source_workbook") or "")
+        source = local_sources.get(_source_key(recorded_source), recorded_source)
         status = str(row.get("status") or "")
         code = _effective_failure_code(row)
         year, filename = _year(source), Path(source).name
@@ -602,15 +638,16 @@ def build_progress_tracker(register: Path, data_root: Path, output: Path) -> Pat
             work_state = "Ready for data follow-up"
         summary_item = finding_summaries.get((str(year or ""), filename, str(contract)), {})
         top_inputs = "; ".join(f"{name} ({count})" for name, count in summary_item.get("tags", Counter()).most_common(3))
-        tracker.append((year, filename, contract, route, status, _category(status), code, row.get("source_rows") or 0, row.get("review_count") or 0, row.get("elapsed_seconds") or 0, _top_target_findings(row), _action(status, code), source, row.get("output_workbook") or "", row.get("audit_workbook") or "", work_state, saved_owner or "Unassigned", _suggested_role(status, code), len(summary_item.get("cells", ())), top_inputs))
+        migrated = _local_output_path(row.get("output_workbook") or "", data_root.parent) if row.get("output_workbook") else ""
+        audit = _local_output_path(row.get("audit_workbook") or "", data_root.parent) if row.get("audit_workbook") else ""
+        tracker.append((year, filename, contract, route, status, _category(status), code, row.get("source_rows") or 0, row.get("review_count") or 0, row.get("elapsed_seconds") or 0, _top_target_findings(row), _action(status, code), source, str(migrated), str(audit), work_state, saved_owner or "Unassigned", _suggested_role(status, code), len(summary_item.get("cells", ())), top_inputs))
     _style_table(tracker, [9, 50, 48, 28, 29, 31, 42, 14, 14, 12, 100, 75, 90, 90, 90, 28, 24, 30, 22, 100], status_column=16)
     _add_state_validation(tracker, 16)
     for row in range(2, tracker.max_row + 1):
         for col in (13, 14, 15):
             path = tracker.cell(row, col).value
             if path:
-                tracker.cell(row, col).hyperlink = Path(path).as_uri()
-                tracker.cell(row, col).style = "Hyperlink"
+                _report_file_link(tracker.cell(row, col), path, output.parent)
         tracker.cell(row, 10).number_format = "0.0"
         tracker.cell(row, 11).alignment = Alignment(wrap_text=True, vertical="top")
 
@@ -625,8 +662,7 @@ def build_progress_tracker(register: Path, data_root: Path, output: Path) -> Pat
         for col in (11, 12, 13):
             path = row[col - 1].value
             if path:
-                row[col - 1].hyperlink = Path(path).as_uri()
-                row[col - 1].style = "Hyperlink"
+                _report_file_link(row[col - 1], path, output.parent)
         row[5].fill = PatternFill("solid", fgColor=STATE_COLORS["Ready for data follow-up"])
         row[6].alignment = Alignment(wrap_text=True, vertical="top")
 
@@ -646,32 +682,42 @@ def build_progress_tracker(register: Path, data_root: Path, output: Path) -> Pat
     laser_sheet = book.create_sheet("LaserScan Inventory")
     laser_sheet.append(("Year", "Workbook", "Source path", "Status", "Work state", "Assigned to", "Suggested owner role", "Next action", "Migrated features"))
     for item in lasers:
-        saved_state, saved_owner = previous_lasers.get(item[2], (None, None))
+        saved_state, saved_owner = previous_lasers.get(_source_key(item[2]), (None, None))
         state = saved_state if saved_state in WORK_STATES else ("Not started" if item[3] == "Red" and item[4] == 0 else "Ready for review")
         laser_sheet.append((item[0], item[1], item[2], item[3], state, saved_owner or "Unassigned", "Emma/Simon", "Plan LaserScan mapping and run pilot" if item[4] == 0 else "Review conversion output", item[4]))
     _style_table(laser_sheet, [9, 65, 110, 20, 22, 24, 30, 55, 20], status_column=5)
     _add_state_validation(laser_sheet, 5)
     for row in range(2, laser_sheet.max_row + 1):
-        laser_sheet.cell(row, 3).hyperlink = Path(laser_sheet.cell(row, 3).value).resolve().as_uri()
-        laser_sheet.cell(row, 3).style = "Hyperlink"
+        _report_file_link(laser_sheet.cell(row, 3), laser_sheet.cell(row, 3).value, output.parent)
 
-    _build_progress_board(book, tracker, laser_sheet, register)
+    _build_progress_kanban(book, tracker, laser_sheet, register,
+                           sum(_migrated_features(item["jobs"]) for item in inventory))
     by_type = {name: [item for item in inventory if _is_laserscan(item["path"]) == (name == "LaserScan")]
                for name in ("LaserScan", "Non-LaserScan")}
     image_data = {
         "physical": {name: len(items) for name, items in by_type.items()},
         "jobs": {name: sum(len(item["jobs"]) for item in items) for name, items in by_type.items()},
+        "outputs_by_type": {name: sum(job.get("status") in {"PASSED", "PASSED_WITH_REVIEW", "FAILED_VALIDATION"}
+                                      for item in items for job in item["jobs"])
+                            for name, items in by_type.items()},
         "readiness": {name: Counter(_file_readiness(item["jobs"])[0] for item in items)
                       for name, items in by_type.items()},
         "statuses": Counter(str(row.get("status") or "") for row in all_jobs),
         "features": sum(_migrated_features(item["jobs"]) for item in inventory),
+        "rows_by_year": {year: sum(int(job.get("output_rows") or 0) for job in all_jobs
+                                   if _year(job.get("source_workbook") or "") == year
+                                   and job.get("status") in {"PASSED", "PASSED_WITH_REVIEW", "FAILED_VALIDATION"})
+                         for year in YEARS},
+        "rows_by_status": {status: sum(int(job.get("output_rows") or 0) for job in all_jobs
+                                       if job.get("status") == status)
+                           for status in ("PASSED", "PASSED_WITH_REVIEW", "FAILED_VALIDATION")},
         "laser_backlog": sum(row[4] == "Not started" for row in laser_sheet.iter_rows(min_row=2, values_only=True)),
         "in_progress": (sum(row[15] == "In progress" for row in tracker.iter_rows(min_row=2, values_only=True))
                         + sum(row[4] == "In progress" for row in laser_sheet.iter_rows(min_row=2, values_only=True))),
     }
     images = render_report_images(output.parent / "john_report_assets", image_data)
     _build_meeting_charts(book, inventory, register, images)
-    _build_file_readiness(book, inventory)
+    _build_file_readiness(book, inventory, output.parent)
 
     output.parent.mkdir(parents=True, exist_ok=True)
     temporary = output.with_name(output.stem + ".tmp.xlsx")

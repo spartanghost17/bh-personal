@@ -1,4 +1,4 @@
-"""Fixed-layout PNG slides for John's migration progress meeting."""
+"""Presentation PNGs built from the same register counts as John's Excel report."""
 
 from __future__ import annotations
 
@@ -8,164 +8,174 @@ import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-from matplotlib.patches import FancyBboxPatch, Patch
+from matplotlib.patches import Patch, Rectangle
 from matplotlib.ticker import MaxNLocator, PercentFormatter
 
 
-NAVY = "#17365d"
-INK = "#16283e"
-MUTED = "#516174"
-BACKGROUND = "#f7f9fc"
-GREEN = "#4c9b64"
-AMBER = "#e5aa34"
-RED = "#d96565"
-BLUE = "#3779ba"
-PALE = "#e5ebf3"
+NAVY = "#183452"
+INK = "#1d2935"
+MUTED = "#5c6977"
+GRID = "#d9e0e6"
+GREEN = "#42845c"
+AMBER = "#bc8424"
+RED = "#b85454"
+BLUE = "#41749c"
+WHITE = "#ffffff"
 
 
-def _canvas(title: str, subtitle: str):
-    fig = plt.figure(figsize=(14, 8), dpi=160, facecolor=BACKGROUND)
-    fig.text(.055, .945, title, fontsize=24, fontweight="bold", color=NAVY, va="top")
-    fig.text(.055, .893, subtitle, fontsize=11, color=MUTED, va="top")
+def _page(number: int, title: str, subtitle: str):
+    fig = plt.figure(figsize=(13.33, 7.5), dpi=160, facecolor=WHITE)
+    fig.text(.055, .958, "DIGDB  /  MIGRATION DELIVERY", fontsize=9, weight="bold", color=BLUE, va="top")
+    fig.text(.94, .958, f"{number:02d} / 04", fontsize=9, color=MUTED, ha="right", va="top")
+    fig.text(.055, .91, title, fontsize=22, weight="bold", color=NAVY, va="top")
+    fig.text(.055, .855, subtitle, fontsize=10, color=MUTED, va="top")
+    fig.add_artist(plt.Line2D([.055, .945], [.825, .825], transform=fig.transFigure, color=GRID, lw=1))
     return fig
 
 
 def _footer(fig, text: str):
-    fig.text(.055, .035, text, fontsize=9, color=MUTED, va="bottom")
+    fig.add_artist(plt.Line2D([.055, .945], [.069, .069], transform=fig.transFigure, color=GRID, lw=1))
+    fig.text(.055, .045, text, fontsize=8.5, color=MUTED, va="center")
 
 
-def _card(fig, x: float, label: str, value: int, detail: str):
-    fig.patches.append(FancyBboxPatch((x, .705), .27, .135,
-                                     boxstyle="round,pad=0.008,rounding_size=0.012",
-                                     transform=fig.transFigure, facecolor="white", edgecolor=PALE))
-    fig.text(x + .018, .813, label, fontsize=10, color=MUTED, va="top")
-    fig.text(x + .018, .78, f"{value:,}", fontsize=25, color=NAVY, fontweight="bold", va="top")
-    fig.text(x + .018, .733, detail, fontsize=9, color=MUTED, va="top")
+def _metric(fig, x: float, label: str, value: int, detail: str):
+    fig.text(x, .75, label.upper(), fontsize=9, weight="bold", color=MUTED)
+    fig.text(x, .687, f"{value:,}", fontsize=28, weight="bold", color=NAVY)
+    fig.text(x, .655, detail, fontsize=9, color=MUTED)
+    fig.add_artist(plt.Line2D([x, x + .255], [.63, .63], transform=fig.transFigure, color=GRID, lw=1))
 
 
-def _axis(ax):
-    ax.set_facecolor(BACKGROUND)
-    ax.spines[["top", "right", "left"]].set_visible(False)
-    ax.spines["bottom"].set_color("#aeb9c7")
-    ax.tick_params(axis="both", labelsize=10, colors=INK, length=0)
-    ax.grid(axis="x", color=PALE, zorder=0)
+def _axis(ax, title: str, unit: str):
+    ax.set_title(title, loc="left", fontsize=12, color=INK, weight="bold", pad=12)
+    ax.set_xlabel(unit, fontsize=9, color=MUTED, labelpad=7)
     ax.set_axisbelow(True)
+    ax.grid(axis="x", color=GRID, lw=.7)
+    ax.spines[["top", "right", "left"]].set_visible(False)
+    ax.spines["bottom"].set_color(GRID)
+    ax.tick_params(axis="both", colors=INK, labelsize=9, length=0)
+    ax.xaxis.set_major_locator(MaxNLocator(integer=True, nbins=5))
+
+
+def _barh(ax, labels, values, colors, title, unit):
+    bars = ax.barh(labels, values, color=colors, height=.52)
+    _axis(ax, title, unit)
+    ax.invert_yaxis()
+    ax.set_xlim(0, max([1, *values]) * 1.18)
+    ax.bar_label(bars, labels=[f"{n:,}" for n in values], padding=5, fontsize=9, color=INK)
 
 
 def _save(fig, path: Path):
-    fig.savefig(path, dpi=160, facecolor=BACKGROUND)
+    fig.savefig(path, dpi=160, facecolor=WHITE)
     plt.close(fig)
 
 
 def render_report_images(directory: Path, data: dict) -> list[Path]:
-    """Render presentation images from the same counts used by the workbook."""
+    """Produce four image files suitable for a slide deck or email attachment."""
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
+    (directory / "03_work_plan.png").unlink(missing_ok=True)  # Retired filename from the older three-image pack.
     types = ("LaserScan", "Non-LaserScan")
-    physical = data["physical"]
-    jobs = data["jobs"]
-    readiness = data["readiness"]
-    statuses = data["statuses"]
+    physical, readiness, statuses = data["physical"], data["readiness"], data["statuses"]
     outputs = sum(statuses[s] for s in ("PASSED", "PASSED_WITH_REVIEW", "FAILED_VALIDATION"))
 
-    fig = _canvas("Migration scope and volume", "2023–2025 source workbooks · latest saved migration register")
-    _card(fig, .055, "PHYSICAL SOURCE FILES", sum(physical.values()), "Each Excel workbook counted once")
-    _card(fig, .365, "DERIVED JOBS", sum(jobs.values()), "Contracts or target sheets in the register")
-    _card(fig, .675, "MIGRATED FEATURE ROWS", data["features"], "Rows written to converted outputs")
-    ax = fig.add_axes([.12, .27, .34, .32])
-    values = [physical[t] for t in types]
-    bars = ax.barh(types, values, color=[BLUE, NAVY], height=.48)
-    _axis(ax)
-    ax.set_title("Physical source files", fontsize=14, color=INK, pad=16, fontweight="bold")
-    ax.set_xlabel("Workbooks", color=MUTED, labelpad=9)
-    ax.set_xlim(0, max(values + [1]) * 1.2)
-    ax.xaxis.set_major_locator(MaxNLocator(integer=True, nbins=5))
-    ax.bar_label(bars, labels=[f"{v:,}" for v in values], padding=5, fontsize=11, color=INK)
-    ax.invert_yaxis()
-    ax = fig.add_axes([.60, .27, .34, .32])
-    values = [jobs[t] for t in types]
-    bars = ax.barh(types, values, color=[BLUE, NAVY], height=.48)
-    _axis(ax)
-    ax.set_title("Jobs derived from source files", fontsize=14, color=INK, pad=16, fontweight="bold")
-    ax.set_xlabel("Registered jobs", color=MUTED, labelpad=9)
-    ax.set_xlim(0, max(values + [1]) * 1.2)
-    ax.xaxis.set_major_locator(MaxNLocator(integer=True, nbins=5))
-    ax.bar_label(bars, labels=[f"{v:,}" for v in values], padding=5, fontsize=11, color=INK)
-    ax.invert_yaxis()
-    fig.text(.055, .16, f"{outputs:,} converted outputs produced · {statuses['SKIPPED_NOT_CORRELATION_SOURCE']:,} source jobs excluded",
-             fontsize=14, color=NAVY, fontweight="bold")
-    _footer(fig, "One physical workbook may yield multiple jobs. Feature rows exclude skipped and technically failed jobs.")
+    fig = _page(1, "Delivery scope and volume", "2023-2025 source workbooks, derived outputs and feature rows")
+    _metric(fig, .055, "Physical source workbooks", sum(physical.values()), "Each original Excel file counted once")
+    _metric(fig, .365, "Derived output files", outputs, "One output per processed job")
+    _metric(fig, .675, "Migrated feature rows", data["features"], "Rows written to output workbooks")
+    ax = fig.add_axes([.12, .24, .34, .30])
+    _barh(ax, types, [physical[t] for t in types], [BLUE, NAVY], "Original workbooks", "Physical Excel files")
+    ax = fig.add_axes([.60, .24, .34, .30])
+    _barh(ax, types, [data["outputs_by_type"][t] for t in types], [BLUE, NAVY],
+          "Converted output workbooks", "Derived Excel files")
+    fig.text(.055, .145, f"{sum(data['jobs'].values()):,} processing jobs in the register; {outputs:,} produced an output and "
+             f"{statuses['SKIPPED_NOT_CORRELATION_SOURCE']:,} were excluded.", fontsize=10.5, color=NAVY)
+    _footer(fig, "A job is one contract or target-schema worksheet. A source workbook can yield several jobs and output files.")
     first = directory / "01_scope_and_volume.png"
     _save(fig, first)
 
-    fig = _canvas("Readiness and conversion outcomes", "Readiness is assessed per physical file; outcomes are counted per derived job")
-    colors = (GREEN, AMBER, RED)
-    ax = fig.add_axes([.30, .56, .62, .25])
+    fig = _page(2, "Readiness and output outcomes", "File readiness and derived output status use different counting units")
+    ax = fig.add_axes([.31, .53, .62, .23])
     for y, name in enumerate(types):
         counts = readiness[name]
         eligible = sum(counts[c] for c in ("Green", "Amber", "Red"))
         left = 0.0
-        for label, color in zip(("Green", "Amber", "Red"), colors):
+        for label, color in zip(("Green", "Amber", "Red"), (GREEN, AMBER, RED)):
             share = counts[label] / eligible if eligible else 0
-            ax.barh(y, share, left=left, height=.48, color=color)
-            if share >= .12:
+            ax.barh(y, share, left=left, color=color, height=.46)
+            if share >= .13:
                 ax.text(left + share / 2, y, f"{share:.0%}", ha="center", va="center",
-                        color="white" if label != "Amber" else INK, fontsize=11, fontweight="bold")
+                        color=WHITE, fontsize=9, weight="bold")
             left += share
-    _axis(ax)
+        fig.text(.055, .73 - y * .115, name, fontsize=10, color=INK, weight="bold")
+        fig.text(.055, .702 - y * .115, f"G {counts['Green']}  |  A {counts['Amber']}  |  R {counts['Red']}",
+                 fontsize=9, color=MUTED)
     ax.set_yticks([])
     ax.invert_yaxis()
     ax.set_xlim(0, 1)
-    ax.xaxis.set_major_formatter(PercentFormatter(1))
     ax.set_xticks([0, .25, .5, .75, 1])
-    ax.set_title("Eligible physical files · Green / Amber / Red", loc="left", fontsize=14, color=INK, pad=13, fontweight="bold")
-    fig.legend(handles=[Patch(facecolor=c, label=l) for l, c in zip(("Green", "Amber", "Red"), colors)],
-               loc="upper left", bbox_to_anchor=(.26, .52), ncol=3, frameon=False, fontsize=10)
-    for y, name in enumerate(types):
-        c = readiness[name]
-        fig.text(.055, .75 - y * .125, name, fontsize=11, color=INK, fontweight="bold")
-        fig.text(.055, .72 - y * .125, f"G {c['Green']}  ·  A {c['Amber']}  ·  R {c['Red']}",
-                 fontsize=10, color=MUTED)
-    fig.text(.055, .475, "Derived job outcomes", fontsize=14, fontweight="bold", color=INK)
+    ax.xaxis.set_major_formatter(PercentFormatter(1))
+    ax.tick_params(axis="x", labelsize=9, colors=INK, length=0)
+    ax.spines[["top", "right", "left"]].set_visible(False)
+    ax.spines["bottom"].set_color(GRID)
+    ax.grid(axis="x", color=GRID, lw=.7)
+    ax.set_axisbelow(True)
+    ax.set_title("Physical file readiness", loc="left", fontsize=12, color=INK, weight="bold", pad=12)
+    fig.legend(handles=[Patch(facecolor=c, label=l) for l, c in zip(("Green", "Amber", "Red"), (GREEN, AMBER, RED))],
+               loc="upper left", bbox_to_anchor=(.29, .51), frameon=False, ncol=3, fontsize=9)
+    ax = fig.add_axes([.30, .145, .63, .27])
     labels = ("Accepted", "Business review", "Data follow-up", "Technical failure")
-    values = (statuses["PASSED"], statuses["PASSED_WITH_REVIEW"], statuses["FAILED_VALIDATION"],
-              sum(v for k, v in statuses.items() if k.startswith("FAILED_TECHNICAL")))
-    ax = fig.add_axes([.25, .16, .67, .28])
-    bars = ax.barh(labels, values, color=(GREEN, AMBER, RED, BLUE), height=.55)
-    _axis(ax)
-    ax.invert_yaxis()
-    ax.set_xlim(0, max(values + (1,)) * 1.16)
-    ax.xaxis.set_major_locator(MaxNLocator(integer=True, nbins=6))
-    ax.set_xlabel("Derived jobs", color=MUTED, labelpad=8)
-    ax.bar_label(bars, labels=[f"{v:,}" for v in values], padding=5, fontsize=11, color=INK)
-    _footer(fig, "File readiness uses the worst derived job; red includes unstarted LaserScan and files with follow-up, even when other jobs passed.")
+    counts = (statuses["PASSED"], statuses["PASSED_WITH_REVIEW"], statuses["FAILED_VALIDATION"],
+              sum(v for k, v in statuses.items() if k.startswith("FAILED") and k != "FAILED_VALIDATION"))
+    _barh(ax, labels, counts, (GREEN, AMBER, RED, BLUE), "Derived output outcomes", "Output files")
+    _footer(fig, "File readiness uses the most urgent job in each source. Red includes LaserScan not started and files needing follow-up.")
     second = directory / "02_readiness_and_outcomes.png"
     _save(fig, second)
 
-    fig = _canvas("Work for Emma and Simon", "Use the Excel Job Tracker and LaserScan Inventory tabs to assign named owners")
-    fig.text(.06, .79, "STAGE", fontsize=10, color=MUTED, fontweight="bold")
-    fig.text(.47, .79, "COUNT", fontsize=10, color=MUTED, fontweight="bold")
-    fig.text(.58, .79, "NEXT ACTION / HANDOFF", fontsize=10, color=MUTED, fontweight="bold")
-    rows = [
-        ("Converted · accepted", statuses["PASSED"], "Confirm acceptance", "John / approver", GREEN),
-        ("Converted · business review", statuses["PASSED_WITH_REVIEW"], "Decide documented exceptions", "Emma/Simon", AMBER),
-        ("Converted · data follow-up", statuses["FAILED_VALIDATION"], "Resolve missing inputs or approve exceptions", "Emma/Simon + source owners", RED),
-        ("Confirmed in progress", data["in_progress"], "Continue assigned work", "Named owner in Excel tracker", BLUE),
-        ("LaserScan files awaiting pilot", data["laser_backlog"], "Plan mapping and first conversion pilot", "Emma/Simon", "#8897aa"),
-    ]
-    for n, (stage, count, action, owner, color) in enumerate(rows):
-        y = .70 - n * .122
-        fig.patches.append(FancyBboxPatch((.055, y - .054), .89, .102,
-                                         boxstyle="round,pad=0.003,rounding_size=0.008",
-                                         transform=fig.transFigure, facecolor="white", edgecolor=PALE))
-        fig.patches.append(FancyBboxPatch((.056, y - .052), .008, .098,
-                                         boxstyle="square,pad=0", transform=fig.transFigure,
-                                         facecolor=color, edgecolor=color))
-        fig.text(.077, y + .015, stage, fontsize=12, color=INK, fontweight="bold", va="center")
-        fig.text(.47, y, f"{count:,}", fontsize=19, color=NAVY, fontweight="bold", va="center")
-        fig.text(.58, y + .014, action, fontsize=11, color=INK, va="center")
-        fig.text(.58, y - .021, f"Suggested: {owner}", fontsize=9, color=MUTED, va="center")
-    _footer(fig, "Counts reflect the saved register. 'In progress' and named ownership are editable work states, not automatically inferred from outcomes.")
-    third = directory / "03_work_plan.png"
+    fig = _page(3, "Feature rows migrated", "Output rows are counted whether an output passed or needs review")
+    _metric(fig, .055, "Rows written to output files", data["features"], "All converted Non-LaserScan jobs")
+    fig.text(.41, .726, "A finding on an output does not mean every row in it is wrong.",
+             fontsize=11, color=NAVY, weight="bold")
+    fig.text(.41, .684, "Row counts describe volume; approval is tracked separately.", fontsize=10, color=MUTED)
+    ax = fig.add_axes([.13, .235, .32, .30])
+    years = sorted(data["rows_by_year"])
+    _barh(ax, [str(y) for y in years], [data["rows_by_year"][y] for y in years],
+          [BLUE] * len(years), "Output rows by source year", "Feature rows")
+    ax = fig.add_axes([.65, .235, .29, .30])
+    _barh(ax, ["Accepted", "Business review", "Data follow-up"],
+          [data["rows_by_status"][s] for s in ("PASSED", "PASSED_WITH_REVIEW", "FAILED_VALIDATION")],
+          (GREEN, AMBER, RED), "Rows by output status", "Feature rows")
+    fig.text(.055, .125, f"{data['rows_by_status']['FAILED_VALIDATION']:,} rows are in converted output files "
+             "with validation findings; this is not a count of defective rows.", fontsize=10, color=NAVY)
+    _footer(fig, "Rows come from the saved register's output_rows field. LaserScan has no migrated rows in this run.")
+    third = directory / "03_feature_rows.png"
     _save(fig, third)
-    return [first, second, third]
+
+    fig = _page(4, "Delivery plan and ownership", "Current register outcomes and agreed next steps")
+    cols = (.055, .405, .515, .725)
+    for x, label in zip(cols, ("WORKSTREAM", "VOLUME", "OWNER", "NEXT MILESTONE")):
+        fig.text(x, .76, label, fontsize=9, weight="bold", color=MUTED)
+    rows = [
+        ("Converted outputs available", f"{outputs:,} files", "Emma/Simon", "Review and hand off", NAVY),
+        ("Business review", f"{statuses['PASSED_WITH_REVIEW']:,} files", "Emma/Simon", "Decide recorded exceptions", AMBER),
+        ("Data follow-up", f"{statuses['FAILED_VALIDATION']:,} files", "Emma/Simon + owners", "Resolve or approve gaps", RED),
+        ("LaserScan column mapping", f"{physical['LaserScan']:,} source files", "Emma", "Expected midweek of 30 Nov", BLUE),
+        ("LaserScan script and pilot", "Not started", "Emma/Simon", "Begin after mapping arrives", BLUE),
+        ("Bulk backend upload", "Investigation", "Owner to confirm", "Assess upload script/API", BLUE),
+    ]
+    for n, (name, volume, owner, action, accent) in enumerate(rows):
+        y = .702 - n * .095
+        if n % 2 == 0:
+            fig.patches.append(Rectangle((.05, y - .045), .90, .082,
+                                         transform=fig.transFigure, facecolor="#f6f8fa", edgecolor="none"))
+        fig.patches.append(Rectangle((.05, y - .045), .003, .082,
+                                     transform=fig.transFigure, facecolor=accent, edgecolor="none"))
+        fig.text(cols[0], y, name, fontsize=10, weight="bold", color=INK, va="center")
+        fig.text(cols[1], y, volume, fontsize=10, color=INK, va="center")
+        fig.text(cols[2], y, owner, fontsize=9.5, color=INK, va="center")
+        fig.text(cols[3], y, action, fontsize=9.5, color=INK, va="center")
+    fig.text(.055, .112, f"Confirmed in progress: {data['in_progress']:,}. Work state is entered manually in Excel; "
+             "the register does not infer live activity.", fontsize=9.5, color=NAVY)
+    _footer(fig, "Timing for the LaserScan mapping is Emma's estimate. Bulk upload remains an investigation, with owner to confirm.")
+    fourth = directory / "04_delivery_plan.png"
+    _save(fig, fourth)
+    return [first, second, third, fourth]
