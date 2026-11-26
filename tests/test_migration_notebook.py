@@ -17,7 +17,7 @@ from unittest.mock import patch
 from zipfile import ZipFile
 
 from openpyxl import Workbook, load_workbook
-from digdb.target_schema import build_target_column_map, unchanged_ili_carryforwards
+from digdb.target_schema import RECOMPUTED_COLUMNS, build_target_column_map, unchanged_ili_carryforwards
 from digdb.progress_tracker import _effective_failure_code, _finding_summaries, _top_target_findings, build_progress_tracker
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -87,6 +87,21 @@ class MigrationRegressionTests(unittest.TestCase):
         values = {54: 42.5, 59: 120, 60: 40, 73: None, 74: '', 75: 15}
         self.assertEqual(unchanged_ili_carryforwards(values), {73:(54,42.5),74:(59,120)})
         self.assertEqual(unchanged_ili_carryforwards({54:'invalid',59:None,60:0,73:None,74:None,75:None}), {75:(60,0)})
+
+    def test_existing_schema_preserves_supplied_nde_depth_percentages(self):
+        self.assertFalse({30, 31} & RECOMPUTED_COLUMNS)
+        self.assertTrue({35, 58, 90, 91, 92, 93, 94, 95} <= RECOMPUTED_COLUMNS)
+        # This source's raw NDE depth and wall thickness cannot be divided
+        # directly; its recorded percentage must be kept as supplied.
+        source = ROOT / 'data/2025/Non-LaserScan/New correlation/451622_20D_corr_mfl.xlsm'
+        book = load_workbook(source, read_only=True, data_only=True)
+        try:
+            sheet = book['Excavation Correlation']
+            self.assertEqual((sheet['AB6'].value, sheet['Y6'].value, sheet['AC6'].value),
+                             (154, 0.309, 49.8))
+            self.assertGreater(sheet['AB6'].value / sheet['Y6'].value * 100, 100)
+        finally:
+            book.close()
 
     def test_target_validation_cause_distinguishes_performance_from_consistency(self):
         choose = self.ns['target_validation_cause']
