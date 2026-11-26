@@ -59,6 +59,35 @@ function isBlank(value: unknown) {
   return value === null || value === undefined || (typeof value === 'string' && value.trim() === '')
 }
 
+function differsFromSnapshot(current: unknown, saved: unknown) {
+  if (isBlank(current) && isBlank(saved)) return false
+  if (!isBlank(current) && !isBlank(saved) && Number.isFinite(Number(current)) && Number.isFinite(Number(saved))) {
+    return Math.abs(Number(current) - Number(saved)) > Math.max(1e-8, Math.abs(Number(saved)) * 1e-9)
+  }
+  return displayValue(current) !== displayValue(saved)
+}
+
+function imperialConversion(mapping: Mapping) {
+  if (mapping.treatment === 'SOURCE_COLUMN_UNIT_CONVERSION') return mapping.reason
+  if (mapping.sourceUnit !== 'IMPERIAL' || isBlank(mapping.oldValue) || isBlank(mapping.expectedValue)) return undefined
+  const column = Number(mapping.targetColumn)
+  const millimetres = [23, 26, 32, 33, 36, 37, 50, 55, 56, 59, 60, 69, 74, 75, 77, 78]
+  const metres = [40, 47]
+  const rule = millimetres.includes(column)
+    ? { source: 'in', target: 'mm', factor: 25.4 }
+    : metres.includes(column)
+      ? { source: 'ft', target: 'm', factor: 0.3048 }
+      : column === 45
+        ? { source: 'ft/s', target: 'm/s', factor: 0.3048 }
+        : undefined
+  if (!rule) return undefined
+  const oldValue = Number(mapping.oldValue)
+  const migratedValue = Number(mapping.expectedValue)
+  if (!Number.isFinite(oldValue) || !Number.isFinite(migratedValue)
+      || Math.abs(oldValue * rule.factor - migratedValue) > Math.max(1e-8, Math.abs(migratedValue) * 1e-9)) return undefined
+  return `${oldValue} ${rule.source} × ${rule.factor} = ${Number(migratedValue.toPrecision(10))} ${rule.target}`
+}
+
 function mappingTargetCell(mapping: Mapping, targetSheet: string): CellRef | undefined {
   if (!targetSheet || !mapping.targetRow || !mapping.targetColumn) return undefined
   return { side: 'target', sheet: targetSheet, row: Number(mapping.targetRow), column: Number(mapping.targetColumn) }
@@ -542,6 +571,13 @@ export default function CompareView({ job, onBack, darkMode }: CompareViewProps)
 
   const inspectorSourceCell = [selectedCell, linkedCell].find((cell) => cell?.side === 'source')
   const inspectorTargetCell = [selectedCell, linkedCell].find((cell) => cell?.side === 'target')
+  const visibleSourceRow = inspectorSourceCell && sourceGrid?.sheet === inspectorSourceCell.sheet
+    ? sourceGrid.rows.find((row) => Number(row.__row) === inspectorSourceCell.row)
+    : undefined
+  const currentSourceLoaded = Boolean(visibleSourceRow && inspectorSourceCell)
+  const currentSourceValue = visibleSourceRow && inspectorSourceCell
+    ? visibleSourceRow[numberToColumn(inspectorSourceCell.column)]
+    : undefined
 
   if (!detail && !error) {
     return <Stack spacing={2}><Skeleton height={55} /><Skeleton variant="rounded" height={650} /></Stack>
@@ -675,9 +711,9 @@ export default function CompareView({ job, onBack, darkMode }: CompareViewProps)
           </Box>
 
           {activeIssue ? (
-            <IssueInspector issue={activeIssue} mapping={activeMapping} mappings={detail?.mappings ?? []} sourceCell={inspectorSourceCell} targetCell={inspectorTargetCell} />
+            <IssueInspector issue={activeIssue} mapping={activeMapping} mappings={detail?.mappings ?? []} sourceCell={inspectorSourceCell} targetCell={inspectorTargetCell} currentSourceLoaded={currentSourceLoaded} currentSourceValue={currentSourceValue} />
           ) : (
-            <MappingInspector mapping={activeMapping} sourceCell={activeMapping && mappingSourceCell(activeMapping)} targetCell={activeMapping && mappingTargetCell(activeMapping, targetSheet)} />
+            <MappingInspector mapping={activeMapping} sourceCell={activeMapping && mappingSourceCell(activeMapping)} targetCell={activeMapping && mappingTargetCell(activeMapping, targetSheet)} currentSourceLoaded={currentSourceLoaded} currentSourceValue={currentSourceValue} />
           )}
         </Box>
 
@@ -761,12 +797,14 @@ function WindowControls({ label, sheets, sheet, setSheet, window, setWindow, max
   )
 }
 
-function IssueInspector({ issue, mapping, mappings, sourceCell, targetCell }: {
+function IssueInspector({ issue, mapping, mappings, sourceCell, targetCell, currentSourceLoaded, currentSourceValue }: {
   issue: Issue
   mapping?: Mapping
   mappings: Mapping[]
   sourceCell?: CellRef
   targetCell?: CellRef
+  currentSourceLoaded: boolean
+  currentSourceValue?: unknown
 }) {
   const evidence = issue.performance_evidence
   if (evidence?.field) {
@@ -875,6 +913,12 @@ function IssueInspector({ issue, mapping, mappings, sourceCell, targetCell }: {
           {sourceCell && <Chip size="small" color="success" variant="outlined" label={`Original link: ${cellLabel(sourceCell, true)}`} />}
           {issue.source_value !== undefined && <Chip size="small" variant="outlined" label={`Source value: ${displayValue(issue.source_value)}`} />}
         </Stack>
+        {currentSourceLoaded && linkedSourceMapping && differsFromSnapshot(currentSourceValue, linkedSourceMapping.oldValue) && (
+          <Alert severity="warning" variant="outlined" sx={{ mb: 1.2 }}>
+            The current original workbook shows {displayValue(currentSourceValue)} at {sourceCell && cellLabel(sourceCell, true)};
+            this migration used {displayValue(linkedSourceMapping.oldValue)}. Rebuild this output from the updated source file.
+          </Alert>
+        )}
         {derivedRule && (
           <Paper variant="outlined" className="performance-rule" sx={{ mb: 1.2 }}>
             <Typography variant="overline" color="primary.main">{derivedRule.title}</Typography>
@@ -920,6 +964,11 @@ function IssueInspector({ issue, mapping, mappings, sourceCell, targetCell }: {
                 <Typography variant="body2" fontWeight={700}>{displayValue(mapping.persistedValue)}</Typography>
               </Box>
             </Stack>
+            {imperialConversion(mapping) && (
+              <Alert severity="info" variant="outlined" sx={{ mt: 1.2 }}>
+                Unit conversion: {imperialConversion(mapping)}
+              </Alert>
+            )}
           </Box>
         )}
         <Alert severity="warning" variant="outlined">
@@ -930,7 +979,13 @@ function IssueInspector({ issue, mapping, mappings, sourceCell, targetCell }: {
   )
 }
 
-function MappingInspector({ mapping, sourceCell, targetCell }: { mapping?: Mapping; sourceCell?: CellRef; targetCell?: CellRef }) {
+function MappingInspector({ mapping, sourceCell, targetCell, currentSourceLoaded, currentSourceValue }: {
+  mapping?: Mapping
+  sourceCell?: CellRef
+  targetCell?: CellRef
+  currentSourceLoaded: boolean
+  currentSourceValue?: unknown
+}) {
   if (!mapping) {
     return (
       <Alert icon={<CenterFocusStrongIcon />} severity="info" sx={{ mt: 1 }}>
@@ -958,6 +1013,17 @@ function MappingInspector({ mapping, sourceCell, targetCell }: { mapping?: Mappi
           </Box>
           <Chip label={mapping.status ?? 'UNKNOWN'} color={mapping.status === 'MATCH' ? 'success' : 'warning'} size="small" />
         </Stack>
+        {currentSourceLoaded && sourceCell && differsFromSnapshot(currentSourceValue, mapping.oldValue) && (
+          <Alert severity="warning" variant="outlined" sx={{ mt: 1.2 }}>
+            The current original workbook shows {displayValue(currentSourceValue)} at {cellLabel(sourceCell, true)};
+            this migration used {displayValue(mapping.oldValue)}. Rebuild this output from the updated source file.
+          </Alert>
+        )}
+        {imperialConversion(mapping) && (
+          <Alert severity="info" variant="outlined" sx={{ mt: 1.2 }}>
+            Unit conversion: {imperialConversion(mapping)}
+          </Alert>
+        )}
         {[83, 84].includes(Number(mapping.targetColumn)) && (
           <Paper variant="outlined" className="performance-rule">
             <Typography variant="overline" color="primary.main">RCA Error / Category rule</Typography>

@@ -38,8 +38,55 @@ from openpyxl.utils import get_column_letter
 VISUALISATION_ROOT = Path(__file__).resolve().parents[1]
 PROJECT_ROOT = VISUALISATION_ROOT.parent
 DEFAULT_OUTPUT_ROOT = PROJECT_ROOT / "discovery_output" / "optimized_migration"
-OUTPUT_ROOT = Path(os.environ.get("DIGDB_OUTPUT_ROOT", DEFAULT_OUTPUT_ROOT)).resolve()
-REGISTER_PATH = OUTPUT_ROOT / "migration_master_register.xlsx"
+
+
+def _source_key(path: str | Path) -> str:
+    text = str(path).replace("\\", "/").casefold()
+    match = re.search(r"/data/(20\d{2}/.+)$", text)
+    return match.group(1) if match else text
+
+
+def latest_complete_register(project_root: Path, explicit_root: str | None = None) -> Path:
+    """Use the newest full run; a partial refresh must not replace the review UI."""
+    if explicit_root:
+        return (Path(explicit_root).resolve() / "migration_master_register.xlsx")
+    data_root = project_root / "data"
+    expected = {
+        _source_key(path)
+        for year in (2023, 2024, 2025)
+        for path in (data_root / str(year)).rglob("*")
+        if path.is_file() and path.suffix.casefold() in {".xlsx", ".xlsm", ".xlsb"}
+        and not path.name.startswith("~$")
+        and not any(part.casefold().replace("-", "").replace(" ", "").startswith("laserscan")
+                    for part in path.parts)
+    }
+    complete = []
+    for path in (project_root / "discovery_output").glob("*/migration_master_register.xlsx"):
+        try:
+            workbook = load_workbook(path, read_only=True, data_only=True)
+            try:
+                sheet = workbook["Contract Register"]
+                rows = sheet.iter_rows(values_only=True)
+                headers = {str(value): index for index, value in enumerate(next(rows)) if value is not None}
+                source_index, status_index = headers["source_workbook"], headers["status"]
+                sources, running = set(), False
+                for row in rows:
+                    if row[source_index]:
+                        sources.add(_source_key(row[source_index]))
+                    running |= str(row[status_index] or "") in {"RUNNING", "QUEUED", "PLANNED"}
+            finally:
+                workbook.close()
+            if expected and expected.issubset(sources) and not running:
+                complete.append(path)
+        except (OSError, KeyError, StopIteration):
+            continue
+    return max(complete, key=lambda path: path.stat().st_mtime_ns) if complete else (
+        project_root / "discovery_output" / "optimized_migration" / "migration_master_register.xlsx"
+    )
+
+
+REGISTER_PATH = latest_complete_register(PROJECT_ROOT, os.environ.get("DIGDB_OUTPUT_ROOT"))
+OUTPUT_ROOT = REGISTER_PATH.parent
 DIST_ROOT = VISUALISATION_ROOT / "dist"
 
 MAX_GRID_ROWS = 250
@@ -438,6 +485,7 @@ class MigrationRepository:
                         "persistedValue": row.get("persisted_value"),
                         "status": row.get("persistence_status"),
                         "treatment": row.get("treatment"),
+                        "sourceUnit": row.get("source_unit"),
                         "reason": row.get("reason"),
                         "sourceInputs": row.get("source_inputs"),
                     }
@@ -1059,7 +1107,10 @@ class MigrationRepository:
         column_start = max(1, column_start)
         column_end = min(max(column_start, column_end), column_start + MAX_GRID_COLUMNS - 1)
 
-        workbook = load_workbook(path, read_only=True, data_only=False, keep_links=False)
+        # Match the migration extractor and audit, which read saved formula
+        # results. Showing formula text here makes the original grid disagree
+        # with the value that was actually migrated.
+        workbook = load_workbook(path, read_only=True, data_only=True, keep_links=False)
         try:
             worksheet_names = {sheet.title for sheet in workbook.worksheets}
             if sheet_name not in worksheet_names:

@@ -55,6 +55,7 @@ export interface Mapping {
   persistedValue?: Scalar
   status?: string
   treatment?: string
+  sourceUnit?: string
   reason?: string
   sourceInputs?: string
 }

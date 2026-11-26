@@ -5,13 +5,58 @@ import io
 import json
 from datetime import datetime
 from pathlib import Path
+from zipfile import ZipFile
 
 from openpyxl import Workbook, load_workbook
 
-from backend.server import MigrationRepository, bounded_migration_folder_name, compact_filename, effective_failure_code, outcome_category, parse_json_cell, row_dicts, source_identity
+from backend.server import MigrationRepository, bounded_migration_folder_name, compact_filename, effective_failure_code, latest_complete_register, outcome_category, parse_json_cell, row_dicts, source_identity
 
 
 class RepositoryTests(unittest.TestCase):
+    def test_grid_shows_saved_formula_result_used_by_migration(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = root / "source.xlsx"
+            workbook = Workbook()
+            workbook.active.title = "Excavation Correlation"
+            workbook.active["A1"] = "=10*2"
+            workbook.save(source)
+            staged = root / "cached.xlsx"
+            with ZipFile(source) as original, ZipFile(staged, "w") as updated:
+                for item in original.infolist():
+                    content = original.read(item.filename)
+                    if item.filename == "xl/worksheets/sheet1.xml":
+                        content = content.replace(b"<f>10*2</f><v />", b"<f>10*2</f><v>20</v>")
+                    updated.writestr(item, content)
+            staged.replace(source)
+            register = root / "register.xlsx"
+            workbook = Workbook()
+            sheet = workbook.active
+            sheet.title = "Contract Register"
+            sheet.append(["source_workbook", "output_workbook", "status"])
+            sheet.append([str(source), str(source), "PASSED"])
+            workbook.save(register)
+            grid = MigrationRepository(register).grid("0", "source", "Excavation Correlation", 1, 1, 1, 1)
+            self.assertEqual(grid["rows"][0]["A"], 20)
+
+    def test_latest_complete_register_skips_newer_partial_run(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = root / "data/2025/Non-LaserScan/sample.xlsm"
+            source.parent.mkdir(parents=True)
+            Workbook().save(source)
+            old = root / "discovery_output/optimized_migration/migration_master_register.xlsx"
+            partial = root / "discovery_output/optimized_migration_new/migration_master_register.xlsx"
+            for path, status in ((old, "PASSED"), (partial, "RUNNING")):
+                path.parent.mkdir(parents=True)
+                workbook = Workbook()
+                sheet = workbook.active
+                sheet.title = "Contract Register"
+                sheet.append(["source_workbook", "status"])
+                sheet.append([str(source), status])
+                workbook.save(path)
+            self.assertEqual(latest_complete_register(root), old)
+
     def test_performance_only_target_cause_is_not_called_consistency_failure(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             audit = Path(folder) / "calculation_audit.xlsx"

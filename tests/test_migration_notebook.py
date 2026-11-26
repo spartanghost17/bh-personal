@@ -84,6 +84,43 @@ class MigrationRegressionTests(unittest.TestCase):
         self.assertTrue(all({record.contract_id for record in group['records']} ==
                             {group['contract_id']} for group in groups))
 
+    def test_existing_target_measurements_follow_each_source_column_unit(self):
+        source = ROOT / 'data/2024/Non LaserScan/New Correlation/451252_20A_corr_mfl.xlsm'
+        record = self.ns['extract_source'](source, self.authorities)['target_sheets'][0]['records'][0]
+        values, labels = list(record.values), list(record.unit_labels)
+        cases = ((23, 2, '(ft)', 609.6), (40, 100, '(ft)', 30.48),
+                 (45, 5, 'ft/s', 1.524), (47, 10, 'ft', 3.048),
+                 (59, .2, '(in)', 5.08))
+        for target_col, source_value, unit_label, _ in cases:
+            native = record.bindings[target_col]
+            values[native-1], labels[native-1] = source_value, unit_label
+        plan = self.ns['plan_target_schema']([replace(record, values=tuple(values),
+                                                      unit_labels=tuple(labels))], self.authorities)
+        for target_col, source_value, unit_label, expected in cases:
+            self.assertAlmostEqual(plan['writes'][(6, target_col)]['value'], expected)
+            item = next(a for a in plan['audit'] if a['target_row'] == 6 and a['target_col'] == target_col)
+            self.assertEqual(item['old_value'], source_value)
+            self.assertEqual(item['source_unit'], unit_label)
+            self.assertEqual(item['treatment'], 'SOURCE_COLUMN_UNIT_CONVERSION')
+        self.assertEqual(self.ns['convert_target_schema_measurement'](.3, 23, '(m)')[0], 300)
+        with self.assertRaises(self.ns['MigrationFailure']):
+            self.ns['convert_target_schema_measurement'](3, 23, 'unspecified feet or metres')
+
+    def test_existing_target_real_feet_column_converts_before_template_write(self):
+        source = ROOT / 'data/2025/Non-LaserScan/New correlation/450455_30I_corr_mfl.xlsm'
+        record = self.ns['extract_source'](source, self.authorities)['target_sheets'][0]['records'][0]
+        native = record.bindings[40]
+        self.assertEqual(record.unit_labels[native-1], '(ft)')
+        raw = record.values[native-1]
+        self.assertIsInstance(raw, (int, float))
+        self.assertNotEqual(raw, 0)
+        plan = self.ns['plan_target_schema']([record], self.authorities)
+        self.assertAlmostEqual(plan['writes'][(6, 40)]['value'], raw * .3048)
+        item = next(a for a in plan['audit'] if a['target_row'] == 6 and a['target_col'] == 40)
+        self.assertEqual(item['source_column'], native)
+        self.assertEqual(item['old_value'], raw)
+        self.assertEqual(item['treatment'], 'SOURCE_COLUMN_UNIT_CONVERSION')
+
     def test_existing_target_dates_are_calendar_dates_before_excel_write(self):
         source = ROOT / 'data/2024/Non LaserScan/Kinder Morgan/KMI 2024 Annual Performance_corr_mfl.xlsm'
         stage = self.ns['extract_source'](source, self.authorities)
@@ -152,6 +189,8 @@ class MigrationRegressionTests(unittest.TestCase):
             self.assertEqual(plan['writes'][(6,reassessed)]['value'], plan['writes'][(6,reported)]['value'])
             audit = next(item for item in plan['audit'] if item['target_row']==6 and item['target_col']==reassessed)
             self.assertEqual(audit['treatment'], 'ILI_REASSESSED_CARRIED_FORWARD')
+            if reassessed in (74, 75):
+                self.assertIn('in × 25.4', audit['reason'])
         self.assertFalse(any(item['issue_code']=='REASSESSED_ILI_DIMENSION_MISSING' for item in plan['reviews']))
 
     def test_existing_schema_ili_carryforward_requires_blank_reassessment(self):
@@ -271,6 +310,18 @@ class MigrationRegressionTests(unittest.TestCase):
             self.assertAlmostEqual(plan['writes'][(6+i, 74)]['value'], (2+i)*25.4)
             self.assertEqual(plan['writes'][(6+i, 9)]['value'], base.contract_id)
 
+    def test_imperial_dimension_lineage_names_the_conversion_and_context(self):
+        record = self.stage['contracts']['452055_26B'][0]
+        plan = self.ns['plan_contract']([record], self.authorities)
+        for target, source in ((36, 32), (37, 33), (59, 50), (60, 51), (74, 67), (75, 68)):
+            audit = next(item for item in plan['audit'] if item['target_row'] == 6 and item['target_col'] == target)
+            self.assertEqual(audit['source_column'], source)
+            self.assertIn('DEFECT', audit['source_header'].upper())
+            if audit['old_value'] not in (None, ''):
+                self.assertEqual(audit['treatment'], 'IMPERIAL_IN_TO_MM')
+                self.assertIn('× 25.4', audit['reason'])
+                self.assertAlmostEqual(audit['expected_value'], float(audit['old_value']) * 25.4)
+
     def test_invalid_measurement_is_left_blank_and_cannot_reach_vba(self):
         base=self.stage['contracts']['452055_26B'][0]
         values=list(base.values);values[41]='-'
@@ -283,10 +334,11 @@ class MigrationRegressionTests(unittest.TestCase):
 
     def test_unapproved_feature_is_blank_and_never_accepted_as_other(self):
         base=self.stage['contracts']['452055_26B'][0]
-        values=list(base.values);values[15]='unapproved feature'
+        values=list(base.values);values[15]='  unapproved feature  '
         plan=self.ns['plan_contract']([replace(base,values=tuple(values))],self.authorities)
         review=next(r for r in plan['reviews'] if r['issue_code']=='TARGET_DROPDOWN_REVIEW_REQUIRED')
         self.assertEqual(review['target_col'],18)
+        self.assertEqual(review['source_value'], '  unapproved feature  ')
         self.assertIsNone(plan['writes'][(6,18)]['value'])
 
     def test_hidden_rows_and_blank_gaps_are_not_dropped(self):
@@ -443,10 +495,20 @@ class MigrationRegressionTests(unittest.TestCase):
 
     def test_report_dates_never_depend_on_excel_locale_or_year_cutoff(self):
         self.assertEqual(self.ns['transform_value']('nde_report_date',None,'NDE Report Date',{}, {})[0], None)
+        self.assertEqual(self.ns['transform_value']('ili_report_date',None,'ILI Report Date',{}, {})[0], None)
         base = self.stage['contracts']['452055_26B'][0]
         headers = list(base.headers)
         headers[base.bindings[13]-1] = ''
         self.assertNotIn(13, self.ns['source_bindings'](headers, self.authorities['specs']))
+        headers = list(base.headers)
+        headers[base.bindings[12]-1] = ''
+        self.assertNotIn(12, self.ns['source_bindings'](headers, self.authorities['specs']))
+        self.assertFalse(next(spec for spec in self.authorities['specs'] if spec['target_col'] == 12)['required'])
+        values = list(base.values)
+        values[base.bindings[12]-1] = None
+        plan = self.ns['plan_contract']([replace(base, values=tuple(values))], self.authorities)
+        self.assertIsNone(plan['writes'][(6, 12)]['value'])
+        self.assertFalse(any(item.get('target_col') == 12 for item in plan['reviews']))
         for value in ('6/30/22','01/02/2023','not a date'):
             with self.assertRaises(self.ns['MigrationFailure']):
                 self.ns['transform_value']('nde_report_date',value,'NDE Report Date',{}, {})
