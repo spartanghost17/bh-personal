@@ -168,23 +168,24 @@ def _build_meeting_charts(book: Workbook, inventory: list[dict], register: Path,
 
     by_type = {name: [item for item in inventory if _is_laserscan(item["path"]) == (name == "LaserScan")]
                for name in ("LaserScan", "Non-LaserScan")}
-    for col, value in enumerate(("File type", "Physical files", "Green", "Amber", "Red", "Excluded", "Ready %", "Migrated rows", "Jobs", "Derived outputs"), 1):
+    for col, value in enumerate(("File type", "Physical files", "Accepted", "Business review",
+                                 "Data follow-up", "Technical failure", "Not started", "Excluded",
+                                 "Migrated rows", "Jobs", "Derived outputs"), 1):
         cell = sheet.cell(4, col, value)
         cell.fill = PatternFill("solid", fgColor=BLUE)
         cell.font = Font(color=WHITE, bold=True)
     for row, name in enumerate(("LaserScan", "Non-LaserScan"), 5):
         files = by_type[name]
-        counts = Counter(_file_readiness(item["jobs"])[0] for item in files)
-        eligible = sum(counts[color] for color in ("Green", "Amber", "Red"))
-        values = (name, len(files), counts["Green"], counts["Amber"], counts["Red"], counts["Excluded"],
-                  counts["Green"] / eligible if eligible else 0,
+        counts = Counter(_file_business_state(item["jobs"]) for item in files)
+        values = (name, len(files), counts["Accepted without review"], counts["Business review"],
+                  counts["Data follow-up"], counts["Technical failure"], counts["Not started"],
+                  counts["Excluded"],
                   sum(_migrated_features(item["jobs"]) for item in files), sum(len(item["jobs"]) for item in files),
                   sum(job.get("status") in {"PASSED", "PASSED_WITH_REVIEW", "FAILED_VALIDATION"}
                       for item in files for job in item["jobs"]))
         for col, value in enumerate(values, 1):
             sheet.cell(row, col, value)
-        sheet.cell(row, 7).number_format = "0.0%"
-    sheet["A8"] = "Green: accepted | Amber: business review | Red: data follow-up, technical issue, or not started."
+    sheet["A8"] = "File readiness is based on the most urgent outcome among its derived contract outputs."
     sheet.merge_cells("A8:P8")
     sheet["A9"] = "A job is one contract or target worksheet. Each converted job produces one derived output workbook. Migrated rows come from output_rows."
     sheet.merge_cells("A9:P9")
@@ -617,9 +618,8 @@ def build_progress_tracker(register: Path, data_root: Path, output: Path) -> Pat
         summary.cell(index, 2, categories[category])
         summary.cell(index, 2).fill = PatternFill("solid", fgColor=PALETTE[category])
     summary["A14"], summary["B14"] = "LaserScan Excel workbooks", len(lasers)
-    laser_readiness = Counter(item[3] for item in lasers)
     summary["A15"], summary["B15"] = "LaserScan processing", (
-        f"{laser_readiness['Green']} green / {laser_readiness['Amber']} amber / {laser_readiness['Red']} red")
+        f"{sum(_file_business_state(item['jobs']) == 'Not started' for item in inventory if _is_laserscan(item['path']))} not started; column mapping pending")
     summary["A17"] = "Status by year (job count)"
     summary["A17"].font = Font(bold=True, size=13)
     category_names = list(PALETTE)

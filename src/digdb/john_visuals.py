@@ -102,7 +102,8 @@ def render_report_images(directory: Path, data: dict) -> list[Path]:
     fig = _page(2, "Readiness and review outcomes", "Source readiness and the disposition of converted contract files")
     ax = fig.add_axes([.31, .53, .62, .23])
     states = (("Accepted without review", GREEN), ("Business review", AMBER),
-              ("Data follow-up", RED), ("Technical failure", BLUE), ("Not started", GREY))
+              ("Data follow-up", RED), ("Technical failure", BLUE),
+              ("Not started", GREY), ("Excluded", "#b7c1cb"))
     for y, name in enumerate(types):
         counts = file_states[name]
         eligible = sum(counts[label] for label, _ in states)
