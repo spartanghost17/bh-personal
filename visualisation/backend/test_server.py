@@ -8,7 +8,7 @@ from pathlib import Path
 
 from openpyxl import Workbook, load_workbook
 
-from backend.server import MigrationRepository, compact_filename, effective_failure_code, outcome_category, parse_json_cell, row_dicts, source_identity
+from backend.server import MigrationRepository, bounded_migration_folder_name, compact_filename, effective_failure_code, outcome_category, parse_json_cell, row_dicts, source_identity
 
 
 class RepositoryTests(unittest.TestCase):
@@ -49,6 +49,13 @@ class RepositoryTests(unittest.TestCase):
         second = compact_filename("453821_CRC_corr_mfl Stage 1 Updated with HydroForm (9 contracts)", "job")
         self.assertLessEqual(len(first), 36)
         self.assertTrue(first.startswith("453821_CRC"))
+        self.assertNotEqual(first, second)
+
+    def test_long_original_folder_keeps_a_distinct_readable_prefix(self) -> None:
+        first = bounded_migration_folder_name("Very long original source workbook name A", 24)
+        second = bounded_migration_folder_name("Very long original source workbook name B", 24)
+        self.assertLessEqual(len(first), 24)
+        self.assertTrue(first.startswith("Very long"))
         self.assertNotEqual(first, second)
 
     def test_outcome_category_is_human_readable(self) -> None:
@@ -107,11 +114,21 @@ class RepositoryTests(unittest.TestCase):
             audit.save(audit_path)
 
             register_path = root / "register.xlsx"
+            source_path = root / "data" / "2023" / "Non LaserScan" / "example.xlsm"
+            source_path.parent.mkdir(parents=True)
+            source_book = Workbook()
+            source_book.active.title = "Excavation Correlation"
+            source_book.save(source_path)
+            migrated_path = root / "migrated.xlsm"
+            migrated_book = Workbook()
+            migrated_book.active.title = "Excavation Correlation"
+            migrated_book.save(migrated_path)
             register = Workbook()
             sheet = register.active
             sheet.title = "Contract Register"
-            sheet.append(["contract_id", "status", "source_workbook", "audit_workbook"])
-            sheet.append(["TEST_01A", "FAILED_VALIDATION", str(root / "data" / "2023" / "Non LaserScan" / "example.xlsm"), str(audit_path)])
+            sheet.append(["contract_id", "status", "source_workbook", "audit_workbook", "output_workbook"])
+            sheet.append(["TEST_01A", "FAILED_VALIDATION", str(source_path), str(audit_path), str(migrated_path)])
+            sheet.append(["TEST_01B", "FAILED_VALIDATION", str(source_path), str(audit_path), str(migrated_path)])
             register.save(register_path)
 
             repository = MigrationRepository(register_path)
@@ -149,10 +166,23 @@ class RepositoryTests(unittest.TestCase):
             self.assertEqual(findings.cell(2, headers["Finding code"]).fill.fgColor.rgb, "00FFC7CE")
 
             emma_root = repository.build_emma_review_tree(root / "emma-review")
-            contract_folder = emma_root / "non-laserscan" / "failed" / "2023" / "TEST_01A"
+            source_folder = emma_root / "non-laserscan" / "failed" / "2023" / "example"
+            contract_folder = source_folder / "TEST_01A"
+            self.assertTrue((source_folder / "example.xlsm").is_file())
             self.assertTrue((contract_folder / "TEST_01A_migration_findings.xlsx").is_file())
-            self.assertTrue((contract_folder / "TEST_01A_migration_findings.csv").is_file())
+            self.assertTrue((contract_folder / "migrated__migrated.xlsm").is_file())
+            self.assertTrue((source_folder / "TEST_01B" / "TEST_01B_migration_findings.xlsx").is_file())
+            self.assertEqual(len(list(source_folder.glob("*.xlsm"))), 1)
+            self.assertEqual(list(emma_root.rglob("*.csv")), [])
             self.assertTrue((emma_root / "DIGDB_migration_handoff.xlsx").is_file())
+
+            register = load_workbook(register_path)
+            register["Contract Register"]["B3"] = "PASSED"
+            register.save(register_path)
+            repository = MigrationRepository(register_path)
+            repository.build_emma_review_tree(emma_root)
+            self.assertFalse((source_folder / "TEST_01B").exists())
+            self.assertTrue((emma_root / "non-laserscan" / "success" / "2023" / "example" / "TEST_01B" / "TEST_01B_migration_findings.xlsx").is_file())
 
 
 if __name__ == "__main__":

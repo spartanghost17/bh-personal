@@ -68,7 +68,10 @@ migration run. The workbook is generated from the current master register and
 audit files when it is requested.
 
 After an Excel-mode notebook run, the same handoff is also assembled under
-`discovery_output/emma-review/<file-type>/<success|review-required|failed>/<year>/`.
-Every contract package contains the original workbook, migrated workbook when
-available, a styled findings workbook, and a CSV copy. Generated handoff files
-remain outside Git and can be rebuilt from the notebook.
+`discovery_output/emma-review/<file-type>/<success|review-required|failed>/<year>/<original-file-name>/<contract>/`.
+The original workbook sits once in its file folder. Each contract folder has
+its migrated workbook when available and a styled findings workbook. The Emma
+package contains no CSV files; unusually long folder names get a stable hash
+suffix so Windows can open the files. Run `generate_emma_review_package.ipynb` from the
+project root to rebuild this package from the existing migration register,
+without rerunning Excel migration. Generated handoff files remain outside Git.

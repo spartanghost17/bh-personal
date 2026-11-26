@@ -247,6 +247,21 @@ def compact_filename(value: Any, fallback: str, limit: int = 36) -> str:
     return f"{cleaned[:limit-9].rstrip('._-')}__{digest}"
 
 
+def migration_folder_name(value: Any, fallback: str = "unnamed") -> str:
+    """Use the same readable source/contract components as the migration notebook."""
+    cleaned = re.sub(r"\s+", " ", str(value or "").replace("\n", " ").strip())
+    return re.sub(r'[<>:"/\\|?*]', "_", cleaned).strip(" .")[:110] or fallback
+
+
+def bounded_migration_folder_name(value: str, limit: int) -> str:
+    if limit < 12:
+        raise ValueError("Emma package path is too long for the original workbook name")
+    if len(value) <= limit:
+        return value
+    digest = hashlib.sha1(value.encode("utf-8")).hexdigest()[:7]
+    return f"{value[:limit-9].rstrip(' ._')}__{digest}"
+
+
 def effective_failure_code(job: dict[str, Any]) -> str | None:
     """Older target registers called performance-only failures consistency failures."""
     code = job.get("failure_code")
@@ -912,33 +927,30 @@ class MigrationRepository:
 
     @staticmethod
     def _deploy_emma_review_tree(staging: Path, destination: Path) -> None:
+        if staging.parent != destination.parent:
+            raise ValueError("Emma staging and destination must share a parent")
         if not destination.exists():
             staging.replace(destination)
             return
-        for source in staging.rglob("*"):
-            relative = source.relative_to(staging)
-            target = destination / relative
-            if source.is_dir():
-                target.mkdir(parents=True, exist_ok=True)
-                continue
-            target.parent.mkdir(parents=True, exist_ok=True)
-            if target.exists():
-                source_stat = source.stat()
-                target_stat = target.stat()
-                # copy2 preserves these attributes for packaged source/migrated
-                # workbooks. Do not touch an identical file that may be open in Excel.
-                if source_stat.st_size == target_stat.st_size and source_stat.st_mtime_ns == target_stat.st_mtime_ns:
-                    continue
-            temporary = target.with_name(f".{target.name}.updating")
-            try:
-                shutil.copy2(source, temporary)
-                temporary.replace(target)
-            except PermissionError as exc:
-                temporary.unlink(missing_ok=True)
-                raise PermissionError(
-                    f"Close the workbook before rebuilding Emma review: {target}"
-                ) from exc
-        shutil.rmtree(staging)
+        backup = destination.with_name(f".{destination.name}.previous-{os.getpid()}")
+        if backup.exists():
+            raise FileExistsError(f"An earlier Emma package backup needs attention: {backup}")
+        try:
+            destination.replace(backup)
+        except OSError as exc:
+            raise PermissionError(f"Close open files in {destination} before rebuilding Emma review") from exc
+        try:
+            staging.replace(destination)
+        except Exception:
+            backup.replace(destination)
+            raise
+        # The replacement is complete. Remove only the sibling backup made above.
+        if backup.parent.resolve() != destination.parent.resolve():
+            raise RuntimeError("Emma backup is outside its destination parent")
+        try:
+            shutil.rmtree(backup)
+        except PermissionError:
+            print(f"[Emma review] Previous package remains at {backup}; close its open files to remove it", flush=True)
 
     def build_emma_review_tree(self, destination: Path) -> Path:
         destination = destination.resolve()
@@ -948,51 +960,67 @@ class MigrationRepository:
         staging.mkdir(parents=True)
         jobs = [dict(job) for job in self.jobs()]
         all_findings: list[dict[str, Any]] = []
-        package_counts = Counter(
-            (
-                source_type_slug(job.get("source_type")),
-                emma_outcome_slug(job.get("status")),
-                str(job.get("source_year") or "unknown-year"),
-                compact_filename(job.get("contract_id") or job.get("source_file"), "unknown-contract"),
-            )
-            for job in jobs
-            if emma_outcome_slug(job.get("status")) is not None
-        )
-        used_folders: Counter[tuple[str, str, str, str]] = Counter()
+        source_groups: dict[tuple[str, str, str, str], set[str]] = {}
+        source_limits: dict[tuple[str, str, str, str, str], int] = {}
+        for job in jobs:
+            outcome = emma_outcome_slug(job.get("status"))
+            if outcome is None:
+                continue
+            source_path = safe_path(job.get("source_workbook"))
+            source_value = str(source_path or job.get("source_workbook") or "").casefold()
+            source_name = migration_folder_name(source_path.stem if source_path else job.get("source_file"))
+            type_name = source_type_slug(job.get("source_type"))
+            year = str(job.get("source_year") or "unknown-year")
+            group = (type_name, outcome, year, source_name)
+            source_groups.setdefault(group, set()).add(source_value)
+            contract = compact_filename(job.get("contract_id") or job.get("source_file"), "unknown-contract")
+            output_path = safe_path(job.get("output_workbook"))
+            output_name = (f"migrated__{safe_filename(output_path.stem, 'migrated')[:44].rstrip('._-')}{output_path.suffix.lower()}"
+                           if output_path else "")
+            finding_name = f"{contract}_migration_findings.xlsx"
+            tail_length = max(len(source_path.name) if source_path else 0,
+                              len(contract) + 1 + max(len(output_name), len(finding_name)) + 4)
+            parent = staging / type_name / outcome / year
+            limit = 250 - len(str(parent)) - 2 - tail_length
+            key = (*group, source_value)
+            source_limits[key] = min(source_limits.get(key, 110), limit)
+        used_contracts: Counter[tuple[str, str, str, str, str]] = Counter()
+        copied_sources: set[Path] = set()
         for index, job in enumerate(jobs, 1):
             outcome = emma_outcome_slug(job.get("status"))
             if outcome is None:
                 continue
             if index == 1 or index % 10 == 0 or index == len(jobs):
                 print(f"[Emma review {index}/{len(jobs)}] {job.get('contract_id') or job.get('source_file')}", flush=True)
+            # Keep the whole package path within Windows' usual 260-character
+            # limit for long multi-contract worksheet labels.
             contract = compact_filename(job.get("contract_id") or job.get("source_file"), "unknown-contract")
             type_name = source_type_slug(job.get("source_type"))
             year = str(job.get("source_year") or "unknown-year")
-            key = (type_name, outcome, year, contract)
-            folder_name = contract
-            if package_counts[key] > 1:
-                source_value = str(job.get("source_workbook") or "source")
-                source_stem = safe_filename(Path(source_value).stem, "source")[:18].rstrip("._-")
-                source_hash = hashlib.sha1(source_value.encode("utf-8")).hexdigest()[:7]
-                folder_name = f"{contract}__{source_stem}__{source_hash}"
-                duplicate_key = (type_name, outcome, year, folder_name)
-                used_folders[duplicate_key] += 1
-                if used_folders[duplicate_key] > 1:
-                    folder_name = f"{folder_name}__{used_folders[duplicate_key]}"
-            folder = staging / type_name / outcome / year / folder_name
-            folder.mkdir(parents=True, exist_ok=True)
             source_path = safe_path(job.get("source_workbook"))
+            source_name = migration_folder_name(source_path.stem if source_path else job.get("source_file"))
+            source_key = (type_name, outcome, year, source_name)
+            source_value = str(source_path or job.get("source_workbook") or "").casefold()
+            if len(source_groups.get(source_key, ())) > 1:
+                source_hash = hashlib.sha1(str(source_path or job.get("source_workbook")).casefold().encode("utf-8")).hexdigest()[:7]
+                source_name = f"{source_name[:101].rstrip(' .')}__{source_hash}"
+            source_name = bounded_migration_folder_name(source_name, source_limits[(*source_key, source_value)])
+            source_folder = staging / type_name / outcome / year / source_name
+            source_folder.mkdir(parents=True, exist_ok=True)
+            if source_path and source_path.is_file() and source_folder not in copied_sources:
+                shutil.copy2(source_path, source_folder / source_path.name)
+                copied_sources.add(source_folder)
+            contract_key = (type_name, outcome, year, source_name, contract)
+            used_contracts[contract_key] += 1
+            folder_name = contract if used_contracts[contract_key] == 1 else f"{contract[:100]}__{used_contracts[contract_key]}"
+            folder = source_folder / folder_name
+            folder.mkdir(parents=True, exist_ok=True)
             output_path = safe_path(job.get("output_workbook"))
-            if source_path and source_path.is_file():
-                source_name = f"original__{safe_filename(source_path.stem, 'source')[:44].rstrip('._-')}{source_path.suffix.lower()}"
-                shutil.copy2(source_path, folder / source_name)
             if output_path and output_path.is_file():
                 output_name = f"migrated__{safe_filename(output_path.stem, 'migrated')[:44].rstrip('._-')}{output_path.suffix.lower()}"
                 shutil.copy2(output_path, folder / output_name)
             rows = self.export_rows_for_job(job)
             all_findings.extend(rows)
-            _, csv_bytes = self.findings_csv_for_job(job, rows, fallback=contract)
-            (folder / f"{contract}_migration_findings.csv").write_bytes(csv_bytes)
             xlsx_name = f"{contract}_migration_findings.xlsx"
             (folder / xlsx_name).write_bytes(self._workbook_bytes(self._handoff_workbook([job], rows)))
         print("[Emma review] Building combined findings workbook", flush=True)
@@ -1001,8 +1029,9 @@ class MigrationRepository:
         )
         (staging / "README.txt").write_text(
             "DIGDB Emma review package\n\n"
-            "Folders are organised as <file-type>/<success|review-required|failed>/<year>/<contract>.\n"
-            "Each contract folder contains the original workbook, migrated workbook when available, a styled findings workbook, and a CSV copy.\n"
+            "Folders are organised as <file-type>/<success|review-required|failed>/<year>/<original-file-name>/<contract>.\n"
+            "The original workbook is stored once in its original-file-name folder. Each contract folder contains the migrated workbook when available and a styled findings workbook.\n"
+            "Very long folder names are shortened with a stable hash to keep Windows paths usable.\n"
             "Open DIGDB_migration_handoff.xlsx for the complete filterable register.\n",
             encoding="utf-8",
         )
