@@ -18,6 +18,8 @@ import unicodedata
 from pathlib import Path
 from typing import Any, Callable
 
+from digdb.tolerances import format_tolerance_bounds
+
 
 CALCULATED_COLUMNS = {25, 30, 31, 35, 49, 58, 63, 64, 65, 66, 67, 68, 80, 81, 82}
 PERFORMANCE_COLUMNS = {90, 91, 92, 93, 94, 95}
@@ -413,8 +415,9 @@ def _worker(job_path: Path) -> None:  # pragma: no cover - exercised with deskto
                 continue
             for confidence, tolerance_column, initial_column, reassessed_column in ((0.9, 65, 66, 81), (0.8, 67, 68, 82)):
                 arguments = (
-                    str(feature), kind, str(category or ""), float(field), str(specification or ""), confidence,
-                    bool(get(row, 22)), int(diameter), str(technology or ""),
+                    str(feature), kind, str(category or ""), float(field),
+                    str((technology if kind == "Deformation" else specification) or ""), confidence,
+                    bool(get(row, 22)) if kind == "Metal Loss" else False, int(diameter), str(technology or ""),
                 )
                 if arguments not in spec_cache:
                     try:
@@ -449,7 +452,7 @@ def _worker(job_path: Path) -> None:  # pragma: no cover - exercised with deskto
                         flatten(bounds)
                         if len(flat) != 2 or any(number(value) is None for value in flat) or flat == [0, 0]:
                             raise ValueError("FindSpec returned no usable tolerance")
-                        spec_cache[arguments] = (abs(float(flat[0])), abs(float(flat[1])))
+                        spec_cache[arguments] = (float(flat[0]), float(flat[1]))
                     except Exception as exc:
                         spec_cache[arguments] = None
                         event("findspec_failed", row=row, confidence=confidence, error=str(exc))
@@ -465,8 +468,9 @@ def _worker(job_path: Path) -> None:  # pragma: no cover - exercised with deskto
                         }
                     )
                     continue
-                low, high = bounds
-                put(row, tolerance_column, f"-{low:.1f} / +{high:.1f}")
+                lower, upper = bounds
+                low, high = abs(lower), abs(upper)
+                put(row, tolerance_column, format_tolerance_bounds(lower, upper))
                 for output_column, depth_column in ((initial_column, 54), (reassessed_column, 73)):
                     depth = number(get(row, depth_column))
                     if depth is not None:

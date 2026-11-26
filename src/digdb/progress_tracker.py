@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import csv
 import json
 import os
 import re
@@ -330,18 +329,31 @@ def _read_register(path: Path) -> list[dict]:
 
 
 def _top_target_findings(job: dict) -> str:
-    if job.get("migration_route") != "TARGET_SCHEMA_CALCULATION_ONLY":
+    route = job.get("migration_route")
+    if route not in {"TARGET_SCHEMA_CALCULATION_ONLY", "TARGET_SCHEMA_TEMPLATE_COPY"}:
         return ""
     audit = job.get("audit_workbook")
     if not audit:
         return ""
-    path = Path(str(audit)).parent / "logs" / "target_result.json"
-    if not path.is_file():
-        return ""
-    try:
-        issues = json.loads(path.read_text(encoding="utf-8")).get("consistency_issues", [])
-    except (OSError, ValueError):
-        return ""
+    if route == "TARGET_SCHEMA_TEMPLATE_COPY":
+        path = Path(str(audit))
+        if not path.is_file():
+            return ""
+        book = load_workbook(path, read_only=True, data_only=True)
+        try:
+            rows = book["Template Check"].iter_rows(values_only=True)
+            headers = [str(value or "") for value in next(rows)]
+            issues = [dict(zip(headers, row)) for row in rows]
+        finally:
+            book.close()
+    else:
+        path = Path(str(audit)).parent / "logs" / "target_result.json"
+        if not path.is_file():
+            return ""
+        try:
+            issues = json.loads(path.read_text(encoding="utf-8")).get("consistency_issues", [])
+        except (OSError, ValueError):
+            return ""
     counts = Counter((item.get("target_col"), item.get("reason")) for item in issues)
     return "; ".join(
         f"{get_column_letter(int(column))} {reason} ({count} {'cell' if count == 1 else 'cells'})"
@@ -394,9 +406,17 @@ def _finding_summaries(emma_root: Path) -> tuple[dict, Counter, dict]:
     theme_jobs: dict[str, set] = {}
     if not emma_root.is_dir():
         return summaries, theme_rows, theme_jobs
-    for path in emma_root.rglob("*_migration_findings.csv"):
-        with path.open("r", encoding="utf-8-sig", newline="") as stream:
-            for finding in csv.DictReader(stream):
+    combined = emma_root / "DIGDB_migration_handoff.xlsx"
+    paths = [combined] if combined.is_file() else list(emma_root.rglob("*_migration_findings.xlsx"))
+    for path in paths:
+        workbook = load_workbook(path, read_only=True, data_only=True)
+        try:
+            if "Findings" not in workbook:
+                continue
+            values = workbook["Findings"].iter_rows(values_only=True)
+            headers = [str(value or "") for value in next(values, ())]
+            for row in values:
+                finding = dict(zip(headers, row))
                 if finding.get("Finding type") != "Validation":
                     continue
                 key = (str(finding.get("Year") or ""), str(finding.get("Original file") or ""), str(finding.get("Contract") or ""))
@@ -410,6 +430,8 @@ def _finding_summaries(emma_root: Path) -> tuple[dict, Counter, dict]:
                     item["tags"][tag] += 1
                     theme_rows[tag] += 1
                     theme_jobs.setdefault(tag, set()).add(key)
+        finally:
+            workbook.close()
     return summaries, theme_rows, theme_jobs
 
 

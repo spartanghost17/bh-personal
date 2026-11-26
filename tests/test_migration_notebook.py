@@ -3,7 +3,6 @@
 Run: .venv/Scripts/python.exe -m unittest discover -s tests -v
 """
 import ast
-import csv
 import contextlib
 import copy
 import io
@@ -18,6 +17,7 @@ from zipfile import ZipFile
 
 from openpyxl import Workbook, load_workbook
 from digdb.target_schema import RECOMPUTED_COLUMNS, build_target_column_map, unchanged_ili_carryforwards
+from digdb.tolerances import format_tolerance_bounds
 from digdb.progress_tracker import _effective_failure_code, _file_business_state, _finding_summaries, _source_key, _top_target_findings, build_progress_tracker
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -53,6 +53,36 @@ class MigrationRegressionTests(unittest.TestCase):
         specs = self.authorities['specs']
         self.assertEqual({s['target_col'] for s in specs}, set(range(2, 96)))
         self.assertTrue(all(s['category'] in {'direct', 'derived', 'macro-populated', 'intentionally blank'} for s in specs))
+
+    def test_existing_target_layout_is_rebuilt_in_current_template_with_lineage(self):
+        source = ROOT / 'data/2024/Non LaserScan/New Correlation/451252_20A_corr_mfl.xlsm'
+        stage = self.ns['extract_source'](source, self.authorities)
+        target = stage['target_sheets'][0]
+        records = target['records']
+        plan = self.ns['plan_target_schema'](records, self.authorities)
+        self.assertEqual(len(records), 11)
+        self.assertEqual(plan['target_rows'], list(range(6, 17)))
+        self.assertNotIn((6, 65), plan['writes'])  # Tolerance comes from template VBA.
+        self.assertNotIn((6, 90), plan['writes'])  # Performance is recalculated.
+        self.assertEqual(plan['writes'][(6, 48)]['value'], '06:15')
+        category = next(item for item in plan['audit'] if item['target_row'] == 6 and item['target_col'] == 83)
+        self.assertEqual(category['source_column'], records[0].bindings[83])
+        self.assertEqual(category['old_value'], 'People ')
+        self.assertEqual(category['expected_value'], 'People')
+        source_code = ''.join(self.notebook['cells'][15]['source'])
+        self.assertIn('plan_target_schema(records, authorities)', source_code)
+        self.assertIn('run_excel_job(output, records, plan', source_code)
+
+    def test_existing_target_layout_splits_multiple_contracts(self):
+        source = ROOT / 'data/2025/Non-LaserScan/Kinder Morgan/2025 KMI Performance_corr_mfl.xlsm'
+        stage = self.ns['extract_source'](source, self.authorities)
+        groups = stage['target_sheets']
+        self.assertGreater(len(groups), 1)
+        self.assertEqual(sum(len(group['records']) for group in groups),
+                         sum(scan['accepted_rows'] for scan in stage['scans']
+                             if scan.get('schema') == 'TARGET_CALCULATION_ONLY'))
+        self.assertTrue(all({record.contract_id for record in group['records']} ==
+                            {group['contract_id']} for group in groups))
 
     def test_kmi_counts_include_both_sheets(self):
         self.assertEqual(sum(map(len, self.stage['contracts'].values())), 86)
@@ -279,11 +309,15 @@ class MigrationRegressionTests(unittest.TestCase):
 
     def test_findspec_display_matches_template_one_decimal_precision(self):
         worker_source = (ROOT / 'src/digdb/target_schema.py').read_text(encoding='utf-8')
-        self.assertIn('f"-{low:.1f} / +{high:.1f}"', worker_source)
-        self.assertNotIn('f"-{low:.4f} / +{high:.4f}"', worker_source)
+        self.assertEqual(format_tolerance_bounds(-11.7, 11.7), '±-11.7')
+        self.assertEqual(format_tolerance_bounds(-11.7, 16.2), '-11.7 / +16.2')
+        self.assertIn('format_tolerance_bounds(lower, upper)', worker_source)
+        self.assertIn('technology if kind == "Deformation" else specification', worker_source)
         notebook_source = NOTEBOOK.read_text(encoding='utf-8')
-        self.assertIn("f'-{low:.1f} / +{high:.1f}'", notebook_source)
-        self.assertNotIn("f'-{low:.4f} / +{high:.4f}'", notebook_source)
+        self.assertIn('format_tolerance_bounds(lower, upper)', notebook_source)
+        self.assertIn("tech if category == 'Deformation' else spec", notebook_source)
+        self.assertTrue(self.ns['valid_macro']('±-11.7', 65))
+        self.assertTrue(self.ns['valid_macro']('-11.7 / +16.2', 67))
 
     def test_header_ambiguity_fails_instead_of_choosing_first(self):
         record = self.stage['contracts']['452055_26B'][0]
@@ -597,13 +631,13 @@ class ProgressTrackerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=ROOT) as folder:
             review = Path(folder) / 'emma-review'
             review.mkdir()
-            with (review / 'example_migration_findings.csv').open('w', encoding='utf-8', newline='') as stream:
-                writer = csv.DictWriter(stream, fieldnames=('Finding type', 'Year', 'Original file', 'Contract', 'Migrated cell', 'Missing input names', 'Reason'))
-                writer.writeheader()
-                for cell in ('Excavation!CK6', 'Excavation!CK6', 'Excavation!CK7'):
-                    writer.writerow({'Finding type': 'Validation', 'Year': '2025', 'Original file': 'source.xlsm',
-                                     'Contract': '123', 'Migrated cell': cell, 'Missing input names': '',
-                                     'Reason': 'ID/OD identification input missing'})
+            handoff = Workbook()
+            findings = handoff.active
+            findings.title = 'Findings'
+            findings.append(('Finding type', 'Year', 'Original file', 'Contract', 'Migrated cell', 'Missing input names', 'Reason'))
+            for cell in ('Excavation!CK6', 'Excavation!CK6', 'Excavation!CK7'):
+                findings.append(('Validation', 2025, 'source.xlsm', '123', cell, '', 'ID/OD identification input missing'))
+            handoff.save(review / 'DIGDB_migration_handoff.xlsx')
             summaries, themes, jobs = _finding_summaries(review)
             key = ('2025', 'source.xlsm', '123')
             self.assertEqual(len(summaries[key]['cells']), 2)
@@ -624,6 +658,19 @@ class ProgressTrackerTests(unittest.TestCase):
                                             'audit_workbook': str(audit)})
             self.assertIn('BR Peak LENGTH Reassessed is blank (2 cells)', summary)
             self.assertIn('BZ RCA Category is blank (1 cell)', summary)
+
+    def test_tracker_reads_template_copy_check_findings(self):
+        with tempfile.TemporaryDirectory(dir=ROOT) as folder:
+            audit = Path(folder) / 'migration_audit.xlsx'
+            book = Workbook()
+            sheet = book.active
+            sheet.title = 'Template Check'
+            sheet.append(('issue_code', 'target_row', 'target_col', 'reason'))
+            sheet.append(('TEMPLATE_CONSISTENCY_FAILURE', 6, 74, 'Reassessed length is blank'))
+            book.save(audit)
+            summary = _top_target_findings({'migration_route': 'TARGET_SCHEMA_TEMPLATE_COPY',
+                                            'audit_workbook': str(audit)})
+            self.assertIn('BV Reassessed length is blank (1 cell)', summary)
 
     def test_tracker_names_performance_only_target_failure(self):
         with tempfile.TemporaryDirectory(dir=ROOT) as folder:
