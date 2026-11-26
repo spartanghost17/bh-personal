@@ -14,6 +14,7 @@ from dataclasses import replace
 from datetime import datetime, time
 from pathlib import Path
 from unittest.mock import patch
+from zipfile import ZipFile
 
 from openpyxl import Workbook, load_workbook
 from digdb.target_schema import build_target_column_map, unchanged_ili_carryforwards
@@ -121,6 +122,13 @@ class MigrationRegressionTests(unittest.TestCase):
         set_cell(74, 40)
         set_cell(90, 0)
         self.assertEqual({item['target_col'] for item in self.ns['template_check_issues'](matrix, [6])}, {83, 84})
+
+    def test_template_check_button_runs_checkconsistency(self):
+        with ZipFile(self.ns['TEMPLATE_PATH']) as book:
+            sheet_xml = book.read('xl/worksheets/sheet4.xml')
+            button_xml = book.read('xl/drawings/vmlDrawing2.vml')
+        self.assertIn(b'macro="[0]!Sheet1.CheckConsistency"', sheet_xml)
+        self.assertIn(b'<x:FmlaMacro>[0]!Sheet1.CheckConsistency</x:FmlaMacro>', button_xml)
 
     def test_legacy_peak_pof_requires_same_record_and_missing_calculation_inputs(self):
         base = self.stage['contracts']['452055_26B'][0]
