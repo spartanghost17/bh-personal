@@ -108,6 +108,24 @@ def _file_readiness(jobs: list[dict]) -> tuple[str, str]:
     return "Red", "Not yet converted"
 
 
+def _file_business_state(jobs: list[dict]) -> str:
+    """Describe the most urgent outcome for one physical source workbook."""
+    if not jobs:
+        return "Not started"
+    statuses = {str(job.get("status") or "") for job in jobs}
+    if statuses == {"SKIPPED_NOT_CORRELATION_SOURCE"}:
+        return "Excluded"
+    if any(status.startswith("FAILED") and status != "FAILED_VALIDATION" for status in statuses):
+        return "Technical failure"
+    if "FAILED_VALIDATION" in statuses:
+        return "Data follow-up"
+    if "PASSED_WITH_REVIEW" in statuses:
+        return "Business review"
+    if statuses == {"PASSED"}:
+        return "Accepted without review"
+    return "Not started"
+
+
 def _migrated_features(jobs: list[dict]) -> int:
     return sum(int(job.get("output_rows") or 0) for job in jobs
                if job.get("status") in {"PASSED", "PASSED_WITH_REVIEW", "FAILED_VALIDATION"})
@@ -702,6 +720,8 @@ def build_progress_tracker(register: Path, data_root: Path, output: Path) -> Pat
                             for name, items in by_type.items()},
         "readiness": {name: Counter(_file_readiness(item["jobs"])[0] for item in items)
                       for name, items in by_type.items()},
+        "file_states": {name: Counter(_file_business_state(item["jobs"]) for item in items)
+                        for name, items in by_type.items()},
         "statuses": Counter(str(row.get("status") or "") for row in all_jobs),
         "features": sum(_migrated_features(item["jobs"]) for item in inventory),
         "rows_by_year": {year: sum(int(job.get("output_rows") or 0) for job in all_jobs

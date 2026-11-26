@@ -18,7 +18,7 @@ from zipfile import ZipFile
 
 from openpyxl import Workbook, load_workbook
 from digdb.target_schema import RECOMPUTED_COLUMNS, build_target_column_map, unchanged_ili_carryforwards
-from digdb.progress_tracker import _effective_failure_code, _finding_summaries, _source_key, _top_target_findings, build_progress_tracker
+from digdb.progress_tracker import _effective_failure_code, _file_business_state, _finding_summaries, _source_key, _top_target_findings, build_progress_tracker
 
 ROOT = Path(__file__).resolve().parents[1]
 NOTEBOOK = ROOT / 'src/notebook/digdb_discovery_cleansing_and_migration_sizing_v5_85-full-migration.ipynb'
@@ -582,6 +582,12 @@ class MigrationRegressionTests(unittest.TestCase):
 
 
 class ProgressTrackerTests(unittest.TestCase):
+    def test_physical_file_status_uses_business_meaning_and_worst_job(self):
+        self.assertEqual(_file_business_state([]), 'Not started')
+        self.assertEqual(_file_business_state([{'status': 'PASSED'}]), 'Accepted without review')
+        self.assertEqual(_file_business_state([{'status': 'PASSED'}, {'status': 'PASSED_WITH_REVIEW'}]), 'Business review')
+        self.assertEqual(_file_business_state([{'status': 'PASSED'}, {'status': 'FAILED_VALIDATION'}]), 'Data follow-up')
+
     def test_source_identity_survives_another_laptop_root(self):
         local = ROOT / 'data' / '2024' / 'Non LaserScan' / 'legacy.xlsm'
         other = r'C:\old-laptop\data\2024\Non LaserScan\legacy.xlsm'

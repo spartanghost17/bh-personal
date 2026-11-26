@@ -8,7 +8,7 @@ import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-from matplotlib.patches import Patch, Rectangle
+from matplotlib.patches import Rectangle
 from matplotlib.ticker import MaxNLocator, PercentFormatter
 
 
@@ -20,6 +20,7 @@ GREEN = "#42845c"
 AMBER = "#bc8424"
 RED = "#b85454"
 BLUE = "#41749c"
+GREY = "#8c99a6"
 WHITE = "#ffffff"
 
 
@@ -75,7 +76,7 @@ def render_report_images(directory: Path, data: dict) -> list[Path]:
     directory.mkdir(parents=True, exist_ok=True)
     (directory / "03_work_plan.png").unlink(missing_ok=True)  # Retired filename from the older three-image pack.
     types = ("LaserScan", "Non-LaserScan")
-    physical, readiness, statuses = data["physical"], data["readiness"], data["statuses"]
+    physical, file_states, statuses = data["physical"], data["file_states"], data["statuses"]
     outputs = sum(statuses[s] for s in ("PASSED", "PASSED_WITH_REVIEW", "FAILED_VALIDATION"))
 
     fig = _page(1, "Delivery scope and volume", "2023-2025 source workbooks, derived outputs and feature rows")
@@ -93,13 +94,15 @@ def render_report_images(directory: Path, data: dict) -> list[Path]:
     first = directory / "01_scope_and_volume.png"
     _save(fig, first)
 
-    fig = _page(2, "Readiness and output outcomes", "File readiness and derived output status use different counting units")
+    fig = _page(2, "Readiness and output outcomes", "Physical source workbooks and derived output workbooks use different counting units")
     ax = fig.add_axes([.31, .53, .62, .23])
+    states = (("Accepted without review", GREEN), ("Business review", AMBER),
+              ("Data follow-up", RED), ("Technical failure", BLUE), ("Not started", GREY))
     for y, name in enumerate(types):
-        counts = readiness[name]
-        eligible = sum(counts[c] for c in ("Green", "Amber", "Red"))
+        counts = file_states[name]
+        eligible = sum(counts[label] for label, _ in states)
         left = 0.0
-        for label, color in zip(("Green", "Amber", "Red"), (GREEN, AMBER, RED)):
+        for label, color in states:
             share = counts[label] / eligible if eligible else 0
             ax.barh(y, share, left=left, color=color, height=.46)
             if share >= .13:
@@ -107,8 +110,13 @@ def render_report_images(directory: Path, data: dict) -> list[Path]:
                         color=WHITE, fontsize=9, weight="bold")
             left += share
         fig.text(.055, .73 - y * .115, name, fontsize=10, color=INK, weight="bold")
-        fig.text(.055, .702 - y * .115, f"G {counts['Green']}  |  A {counts['Amber']}  |  R {counts['Red']}",
-                 fontsize=9, color=MUTED)
+        details = [(label, color) for label, color in states if counts[label]]
+        for line, (label, color) in enumerate(details):
+            line_y = .702 - y * .115 - line * .018
+            fig.patches.append(Rectangle((.055, line_y - .004), .007, .011,
+                                         transform=fig.transFigure, facecolor=color, edgecolor="none"))
+            fig.text(.068, line_y, f"{label}: {counts[label]}", fontsize=8.5,
+                     color=MUTED, va="center")
     ax.set_yticks([])
     ax.invert_yaxis()
     ax.set_xlim(0, 1)
@@ -120,14 +128,12 @@ def render_report_images(directory: Path, data: dict) -> list[Path]:
     ax.grid(axis="x", color=GRID, lw=.7)
     ax.set_axisbelow(True)
     ax.set_title("Physical file readiness", loc="left", fontsize=12, color=INK, weight="bold", pad=12)
-    fig.legend(handles=[Patch(facecolor=c, label=l) for l, c in zip(("Green", "Amber", "Red"), (GREEN, AMBER, RED))],
-               loc="upper left", bbox_to_anchor=(.29, .51), frameon=False, ncol=3, fontsize=9)
     ax = fig.add_axes([.30, .145, .63, .27])
     labels = ("Accepted", "Business review", "Data follow-up", "Technical failure")
     counts = (statuses["PASSED"], statuses["PASSED_WITH_REVIEW"], statuses["FAILED_VALIDATION"],
               sum(v for k, v in statuses.items() if k.startswith("FAILED") and k != "FAILED_VALIDATION"))
     _barh(ax, labels, counts, (GREEN, AMBER, RED, BLUE), "Derived output outcomes", "Output files")
-    _footer(fig, "File readiness uses the most urgent job in each source. Red includes LaserScan not started and files needing follow-up.")
+    _footer(fig, "Physical-file status follows its most urgent derived job. LaserScan is not started while its column mapping is pending.")
     second = directory / "02_readiness_and_outcomes.png"
     _save(fig, second)
 
