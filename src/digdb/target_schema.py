@@ -21,6 +21,7 @@ from typing import Any, Callable
 
 CALCULATED_COLUMNS = {25, 30, 31, 35, 49, 58, 63, 64, 65, 66, 67, 68, 80, 81, 82}
 PERFORMANCE_COLUMNS = {90, 91, 92, 93, 94, 95}
+RECOMPUTED_COLUMNS = (CALCULATED_COLUMNS - {30, 31}) | PERFORMANCE_COLUMNS
 
 
 def unchanged_ili_carryforwards(values: dict[int, Any]) -> dict[int, tuple[int, Any]]:
@@ -352,7 +353,15 @@ def _worker(job_path: Path) -> None:  # pragma: no cover - exercised with deskto
 
         valid_pof = {"GC", "PT", "AG", "CG", "PH", "AS", "CS"}
         carryforwards: list[dict[str, int]] = []
+        depth_fills: list[dict[str, int]] = []
         event("native_calculations_start", rows=len(rows))
+        # AD/AE are direct mapped field measurements in the approved mapping.
+        # All other calculated outputs must come from this run, never from stale
+        # values already present in a historical target-schema workbook.
+        for row in rows:
+            for column in RECOMPUTED_COLUMNS:
+                put(row, column, None)
+        event("calculated_outputs_cleared", rows=len(rows), columns=len(RECOMPUTED_COLUMNS))
         for row in rows:
             measurements = {column: get(row, column) for column in (54, 59, 60, 73, 74, 75)}
             for reassessed, (reported, value) in unchanged_ili_carryforwards(measurements).items():
@@ -367,10 +376,12 @@ def _worker(job_path: Path) -> None:  # pragma: no cover - exercised with deskto
                 put(row, 49, ili_orientation)
             raw_depth = number(get(row, 29))
             nwt, awt = number(get(row, 50)), number(get(row, 26))
-            if raw_depth is not None and nwt not in (None, 0):
-                put(row, 30, round(raw_depth / nwt * 100, 1))
-            if raw_depth is not None and awt not in (None, 0):
-                put(row, 31, round(raw_depth / awt * 100, 1))
+            if get(row, 30) in (None, "") and raw_depth is not None and nwt not in (None, 0):
+                if put(row, 30, round(raw_depth / nwt * 100, 1)):
+                    depth_fills.append({"target_row": row, "canonical_col": 30})
+            if get(row, 31) in (None, "") and raw_depth is not None and awt not in (None, 0):
+                if put(row, 31, round(raw_depth / awt * 100, 1)):
+                    depth_fills.append({"target_row": row, "canonical_col": 31})
             if "metal loss" in str(get(row, 18) or "").casefold():
                 nde_pof = pof(get(row, 36), get(row, 37), get(row, 26), unit_cells[36])
                 if nde_pof:
@@ -542,6 +553,7 @@ def _worker(job_path: Path) -> None:  # pragma: no cover - exercised with deskto
             "events": [json.loads(line) for line in events.read_text(encoding="utf-8").splitlines() if line.strip()],
             "calculation_findings": calculation_findings,
             "carryforwards": carryforwards,
+            "depth_fills": depth_fills,
             "consistency_issues": consistency_issues,
             "canonical_rows": final_rows,
         }

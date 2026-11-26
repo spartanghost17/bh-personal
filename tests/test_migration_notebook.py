@@ -99,7 +99,28 @@ class MigrationRegressionTests(unittest.TestCase):
         plan = self.ns['plan_contract']([record], self.authorities)
         self.assertIsNone(plan['writes'][(6, 29)]['value'])
         self.assertTrue(any(item['issue_code'] == 'NDE_DEPTH_BUTTON_REQUIRES_MM'
-                            and item['target_col'] == 29 for item in plan['reviews']))
+                            and item['target_col'] == 29 for item in plan['operational_notes']))
+        self.assertFalse(any(item['issue_code'] == 'NDE_DEPTH_BUTTON_REQUIRES_MM'
+                             for item in plan['reviews']))
+
+    def test_template_check_only_requires_its_declared_inputs(self):
+        matrix = {6: [None] * 95}
+        def set_cell(col, value):
+            matrix[6][col-1] = value
+        for col, value in ((30, 22.4), (41, 'Metal Loss'), (54, 23.1),
+                           (73, 23.1), (74, 40), (75, 12)):
+            set_cell(col, value)
+        for col in range(90, 96):
+            set_cell(col, 1)
+        self.assertEqual(self.ns['template_check_issues'](matrix, [6]), [])
+        # No raw NDE depth in AC, no NDE report date, and no calculated POF
+        # category are required by the template CheckConsistency VBA.
+        set_cell(74, None)
+        issues = self.ns['template_check_issues'](matrix, [6])
+        self.assertEqual([(item['target_row'], item['target_col']) for item in issues], [(6, 74)])
+        set_cell(74, 40)
+        set_cell(90, 0)
+        self.assertEqual({item['target_col'] for item in self.ns['template_check_issues'](matrix, [6])}, {83, 84})
 
     def test_legacy_peak_pof_requires_same_record_and_missing_calculation_inputs(self):
         base = self.stage['contracts']['452055_26B'][0]
@@ -108,36 +129,28 @@ class MigrationRegressionTests(unittest.TestCase):
         values[30],values[31],values[32] = 'PT',None,None
         record = replace(base,values=tuple(values))
         plan = self.ns['plan_contract']([record],self.authorities)
-        self.assertEqual(plan['peak_pof_fallbacks'][0]['value'],'PT')
-        self.assertEqual(plan['peak_pof_fallbacks'][0]['source_column'],31)
         self.assertNotIn((6,35),plan['writes'])
+        self.assertNotIn('peak_pof_fallbacks',plan)
         values[31],values[32] = 1,2
-        self.assertEqual(self.ns['plan_contract']([replace(base,values=tuple(values))],self.authorities)['peak_pof_fallbacks'],[])
+        self.assertNotIn((6,35), self.ns['plan_contract']([replace(base,values=tuple(values))],self.authorities)['writes'])
         values[30],values[31] = 'Missing Info',None
-        self.assertEqual(self.ns['plan_contract']([replace(base,values=tuple(values))],self.authorities)['peak_pof_fallbacks'],[])
+        self.assertNotIn((6,35), self.ns['plan_contract']([replace(base,values=tuple(values))],self.authorities)['writes'])
 
-    def test_legacy_peak_pof_restoration_is_validated_and_audited(self):
+    def test_legacy_peak_pof_is_never_restored_from_source(self):
         records,plan,matrix,events = self.validation_fixture()
         values = list(records[0].values)
         values[30],values[31],values[32] = 'GC',None,None
         records[0] = replace(records[0], values=tuple(values))
         plan = self.ns['plan_contract'](records,self.authorities)
+        matrix[6][34] = 'Missing Info'
         matrix[6][35] = matrix[6][36] = None
-        events.append(dict(stage='legacy_peak_pof_restored',target_row=6,value='GC'))
         result = self.ns['validate_output'](matrix,records,plan,events,self.authorities)
         self.assertEqual(result['failures'],[])
         audit = next(a for a in plan['audit'] if a['target_row']==6 and a['target_col']==35)
         self.assertEqual(audit['source_column'],31)
         self.assertEqual(audit['old_value'],'GC')
-        self.assertEqual(audit['treatment'],'LEGACY_PEAK_POF_RETAINED')
-        self.assertEqual(audit['persistence_status'],'MATCH')
-        self.assertTrue(any(r['issue_code']=='LEGACY_PEAK_POF_RETAINED' for r in plan['reviews']))
-        events[-1]['value']='PT'
-        result = self.ns['validate_output'](matrix,records,plan,events,self.authorities)
-        self.assertTrue(any(f['issue_code']=='LEGACY_POF_RESTORE_MISMATCH' for f in result['failures']))
-        matrix[6][34]=None
-        result = self.ns['validate_output'](matrix,records,plan,events,self.authorities)
-        self.assertTrue(any(f['issue_code']=='LEGACY_POF_NOT_RETAINED' for f in result['failures']))
+        self.assertEqual(audit['category'],'macro-populated')
+        self.assertFalse(any(e['stage']=='legacy_peak_pof_restored' for e in events))
 
     def test_differing_source_headers_do_not_shift_context(self):
         record = self.stage['contracts']['452055_26B'][0]
