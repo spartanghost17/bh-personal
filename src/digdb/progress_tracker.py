@@ -740,6 +740,8 @@ def build_progress_tracker(register: Path, data_root: Path, output: Path) -> Pat
                for name in ("LaserScan", "Non-LaserScan")}
     image_data = {
         "physical": {name: len(items) for name, items in by_type.items()},
+        "converted_sources": sum(any(job.get("status") in {"PASSED", "PASSED_WITH_REVIEW", "FAILED_VALIDATION"}
+                                     for job in item["jobs"]) for item in by_type["Non-LaserScan"]),
         "jobs": {name: sum(len(item["jobs"]) for item in items) for name, items in by_type.items()},
         "target_schema_jobs": sum(row.get("migration_route") == "TARGET_SCHEMA_TEMPLATE_COPY" for row in jobs),
         "target_schema_sheets": len({(str(row.get("source_workbook") or ""), str(row.get("source_worksheets") or ""))

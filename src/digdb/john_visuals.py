@@ -81,25 +81,22 @@ def render_report_images(directory: Path, data: dict) -> list[Path]:
 
     fig = _page(1, "Delivery scope and volume", "2023-2025 source workbooks, derived outputs and feature rows")
     _metric(fig, .055, "Physical source workbooks", sum(physical.values()), "Each original Excel file counted once")
-    _metric(fig, .365, "Derived output files", outputs, "One output per processed job")
+    _metric(fig, .365, "Converted contract files", outputs, "Available for review and handoff")
     _metric(fig, .675, "Migrated feature rows", data["features"], "Rows written to output workbooks")
     ax = fig.add_axes([.12, .24, .34, .30])
     _barh(ax, types, [physical[t] for t in types], [BLUE, NAVY], "Original workbooks", "Physical Excel files")
     ax = fig.add_axes([.60, .24, .34, .30])
     _barh(ax, types, [data["outputs_by_type"][t] for t in types], [BLUE, NAVY],
           "Converted output workbooks", "Derived Excel files")
-    fig.text(.055, .145, f"{sum(data['jobs'].values()):,} register entries: {outputs:,} contract outputs and "
-             f"{statuses['SKIPPED_NOT_CORRELATION_SOURCE']:,} excluded source.", fontsize=10.5, color=NAVY)
-    extra_outputs = data["target_schema_jobs"] - data["target_schema_sheets"]
-    fig.text(.055, .112,
-             f"{data['target_schema_sheets']:,} existing-schema worksheets now yield "
-             f"{data['target_schema_jobs']:,} contract outputs (+{extra_outputs:,}); source scope did not grow.",
-             fontsize=9.5, color=MUTED)
-    _footer(fig, "Physical workbooks are counted once. A workbook may contain several PPS contracts and produce several outputs.")
+    fig.text(.055, .145,
+             f"{data['converted_sources']:,} Non-LaserScan source workbooks have been converted into "
+             f"{outputs:,} contract files covering {data['features']:,} feature rows.",
+             fontsize=10.5, color=NAVY)
+    _footer(fig, "2023–2025 delivery snapshot. Readiness and review outcomes are shown on the next page.")
     first = directory / "01_scope_and_volume.png"
     _save(fig, first)
 
-    fig = _page(2, "Readiness and output outcomes", "Physical source workbooks and derived output workbooks use different counting units")
+    fig = _page(2, "Readiness and review outcomes", "Source readiness and the disposition of converted contract files")
     ax = fig.add_axes([.31, .53, .62, .23])
     states = (("Accepted without review", GREEN), ("Business review", AMBER),
               ("Data follow-up", RED), ("Technical failure", BLUE), ("Not started", GREY))
@@ -138,15 +135,16 @@ def render_report_images(directory: Path, data: dict) -> list[Path]:
     counts = (statuses["PASSED"], statuses["PASSED_WITH_REVIEW"], statuses["FAILED_VALIDATION"],
               sum(v for k, v in statuses.items() if k.startswith("FAILED") and k != "FAILED_VALIDATION"))
     _barh(ax, labels, counts, (GREEN, AMBER, RED, BLUE), "Derived output outcomes", "Output files")
-    _footer(fig, "Physical-file status follows its most urgent derived job. LaserScan is not started while its column mapping is pending.")
+    _footer(fig, "LaserScan conversion awaits the agreed column mapping. Converted files are available for business review.")
     second = directory / "02_readiness_and_outcomes.png"
     _save(fig, second)
 
     fig = _page(3, "Feature rows migrated", "Output rows are counted whether an output passed or needs review")
     _metric(fig, .055, "Rows written to output files", data["features"], "All converted Non-LaserScan jobs")
-    fig.text(.41, .726, "A finding on an output does not mean every row in it is wrong.",
+    fig.text(.41, .726, "Validation findings are recorded at file level.",
              fontsize=11, color=NAVY, weight="bold")
-    fig.text(.41, .684, "Row counts describe volume; approval is tracked separately.", fontsize=10, color=MUTED)
+    fig.text(.41, .684, "The row count covers all converted features; approval is tracked separately.",
+             fontsize=10, color=MUTED)
     ax = fig.add_axes([.13, .235, .32, .30])
     years = sorted(data["rows_by_year"])
     _barh(ax, [str(y) for y in years], [data["rows_by_year"][y] for y in years],
@@ -155,9 +153,10 @@ def render_report_images(directory: Path, data: dict) -> list[Path]:
     _barh(ax, ["Accepted", "Business review", "Data follow-up"],
           [data["rows_by_status"][s] for s in ("PASSED", "PASSED_WITH_REVIEW", "FAILED_VALIDATION")],
           (GREEN, AMBER, RED), "Rows by output status", "Feature rows")
-    fig.text(.055, .125, f"{data['rows_by_status']['FAILED_VALIDATION']:,} rows are in converted output files "
-             "with validation findings; this is not a count of defective rows.", fontsize=10, color=NAVY)
-    _footer(fig, "Rows come from the saved register's output_rows field. LaserScan has no migrated rows in this run.")
+    fig.text(.055, .125,
+             f"{data['rows_by_status']['FAILED_VALIDATION']:,} rows belong to output files requiring data follow-up.",
+             fontsize=10, color=NAVY)
+    _footer(fig, "Feature rows were written to converted contract files. LaserScan conversion has not started.")
     third = directory / "03_feature_rows.png"
     _save(fig, third)
 
@@ -169,7 +168,7 @@ def render_report_images(directory: Path, data: dict) -> list[Path]:
         ("Converted outputs available", f"{outputs:,} files", "Emma/Simon", "Review and hand off", NAVY),
         ("Business review", f"{statuses['PASSED_WITH_REVIEW']:,} files", "Emma/Simon", "Decide recorded exceptions", AMBER),
         ("Data follow-up", f"{statuses['FAILED_VALIDATION']:,} files", "Emma/Simon + owners", "Resolve or approve gaps", RED),
-        ("LaserScan column mapping", f"{physical['LaserScan']:,} source files", "Emma", "Expected midweek of 30 Nov", BLUE),
+        ("LaserScan column mapping", f"{physical['LaserScan']:,} source files", "Emma", "Expected next week", BLUE),
         ("LaserScan script and pilot", "Not started", "Emma/Simon", "Begin after mapping arrives", BLUE),
         ("Bulk backend upload", "Investigation", "Owner to confirm", "Assess upload script/API", BLUE),
     ]
@@ -184,8 +183,8 @@ def render_report_images(directory: Path, data: dict) -> list[Path]:
         fig.text(cols[1], y, volume, fontsize=10, color=INK, va="center")
         fig.text(cols[2], y, owner, fontsize=9.5, color=INK, va="center")
         fig.text(cols[3], y, action, fontsize=9.5, color=INK, va="center")
-    fig.text(.055, .112, f"Confirmed in progress: {data['in_progress']:,}. Work state is entered manually in Excel; "
-             "the register does not infer live activity.", fontsize=9.5, color=NAVY)
+    fig.text(.055, .112, "Current focus: review converted outputs and resolve recorded data gaps.",
+             fontsize=9.5, color=NAVY)
     _footer(fig, "Timing for the LaserScan mapping is Emma's estimate. Bulk upload remains an investigation, with owner to confirm.")
     fourth = directory / "04_delivery_plan.png"
     _save(fig, fourth)
