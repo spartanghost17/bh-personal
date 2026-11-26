@@ -2,15 +2,29 @@ import tempfile
 import unittest
 import csv
 import io
+import json
 from datetime import datetime
 from pathlib import Path
 
 from openpyxl import Workbook, load_workbook
 
-from backend.server import MigrationRepository, compact_filename, outcome_category, parse_json_cell, row_dicts, source_identity
+from backend.server import MigrationRepository, compact_filename, effective_failure_code, outcome_category, parse_json_cell, row_dicts, source_identity
 
 
 class RepositoryTests(unittest.TestCase):
+    def test_performance_only_target_cause_is_not_called_consistency_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            audit = Path(folder) / "calculation_audit.xlsx"
+            logs = audit.parent / "logs"
+            logs.mkdir()
+            result = logs / "target_result.json"
+            job = {"failure_code": "TARGET_SCHEMA_CONSISTENCY_FAILURE",
+                   "migration_route": "TARGET_SCHEMA_CALCULATION_ONLY", "audit_workbook": str(audit)}
+            result.write_text(json.dumps({"consistency_issues": []}), encoding="utf-8")
+            self.assertEqual(effective_failure_code(job), "PERFORMANCE_OUTPUT_INCOMPLETE")
+            result.write_text(json.dumps({"consistency_issues": [{"reason": "Missing ILI"}]}), encoding="utf-8")
+            self.assertEqual(effective_failure_code(job), "TARGET_SCHEMA_CONSISTENCY_FAILURE")
+
     def test_row_dicts_decodes_structured_cells(self) -> None:
         workbook = Workbook()
         sheet = workbook.active

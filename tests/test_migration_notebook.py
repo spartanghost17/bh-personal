@@ -17,7 +17,7 @@ from unittest.mock import patch
 
 from openpyxl import Workbook, load_workbook
 from digdb.target_schema import build_target_column_map, unchanged_ili_carryforwards
-from digdb.progress_tracker import _finding_summaries, _top_target_findings, build_progress_tracker
+from digdb.progress_tracker import _effective_failure_code, _finding_summaries, _top_target_findings, build_progress_tracker
 
 ROOT = Path(__file__).resolve().parents[1]
 NOTEBOOK = ROOT / 'src/notebook/digdb_discovery_cleansing_and_migration_sizing_v5_85-full-migration.ipynb'
@@ -86,6 +86,13 @@ class MigrationRegressionTests(unittest.TestCase):
         values = {54: 42.5, 59: 120, 60: 40, 73: None, 74: '', 75: 15}
         self.assertEqual(unchanged_ili_carryforwards(values), {73:(54,42.5),74:(59,120)})
         self.assertEqual(unchanged_ili_carryforwards({54:'invalid',59:None,60:0,73:None,74:None,75:None}), {75:(60,0)})
+
+    def test_target_validation_cause_distinguishes_performance_from_consistency(self):
+        choose = self.ns['target_validation_cause']
+        performance = {'issue_code': 'PERFORMANCE_OUTPUT_INCOMPLETE'}
+        consistency = {'issue_code': 'TARGET_SCHEMA_CONSISTENCY_FAILURE'}
+        self.assertEqual(choose([performance]), 'PERFORMANCE_OUTPUT_INCOMPLETE')
+        self.assertEqual(choose([performance, consistency]), 'TARGET_SCHEMA_CONSISTENCY_FAILURE')
 
     def test_depth_buttons_warn_when_legacy_source_has_only_percentages(self):
         record = self.stage['contracts']['452055_26B'][0]
@@ -570,6 +577,19 @@ class ProgressTrackerTests(unittest.TestCase):
                                             'audit_workbook': str(audit)})
             self.assertIn('BR Peak LENGTH Reassessed is blank (2 cells)', summary)
             self.assertIn('BZ RCA Category is blank (1 cell)', summary)
+
+    def test_tracker_names_performance_only_target_failure(self):
+        with tempfile.TemporaryDirectory(dir=ROOT) as folder:
+            audit = Path(folder) / 'calculation_audit.xlsx'
+            logs = audit.parent / 'logs'
+            logs.mkdir()
+            result = logs / 'target_result.json'
+            job = {'migration_route': 'TARGET_SCHEMA_CALCULATION_ONLY',
+                   'failure_code': 'TARGET_SCHEMA_CONSISTENCY_FAILURE', 'audit_workbook': str(audit)}
+            result.write_text(json.dumps({'consistency_issues': []}), encoding='utf-8')
+            self.assertEqual(_effective_failure_code(job), 'PERFORMANCE_OUTPUT_INCOMPLETE')
+            result.write_text(json.dumps({'consistency_issues': [{'reason': 'Missing ILI'}]}), encoding='utf-8')
+            self.assertEqual(_effective_failure_code(job), 'TARGET_SCHEMA_CONSISTENCY_FAILURE')
 
     def test_tracker_counts_laserscan_separately_and_includes_charts(self):
         with tempfile.TemporaryDirectory(dir=ROOT) as folder:

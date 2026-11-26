@@ -328,6 +328,24 @@ def _top_target_findings(job: dict) -> str:
     )
 
 
+def _effective_failure_code(job: dict) -> str:
+    """Display performance-only target failures accurately in older registers."""
+    code = str(job.get("failure_code") or "")
+    if code != "TARGET_SCHEMA_CONSISTENCY_FAILURE" or job.get("migration_route") != "TARGET_SCHEMA_CALCULATION_ONLY":
+        return code
+    audit = job.get("audit_workbook")
+    if not audit:
+        return code
+    result_path = Path(str(audit)).parent / "logs" / "target_result.json"
+    try:
+        result = json.loads(result_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return code
+    if "consistency_issues" in result and not result["consistency_issues"]:
+        return "PERFORMANCE_OUTPUT_INCOMPLETE"
+    return code
+
+
 def _issue_tag(finding: dict) -> str:
     reason = str(finding.get("Reason") or "")
     column = str(finding.get("Migrated column name") or "")
@@ -619,7 +637,7 @@ def build_progress_tracker(register: Path, data_root: Path, output: Path) -> Pat
     for row in sorted(jobs, key=lambda item: (_year(item.get("source_workbook") or "") or 0, str(item.get("source_workbook") or ""), str(item.get("contract_id") or ""))):
         source = str(row.get("source_workbook") or "")
         status = str(row.get("status") or "")
-        code = str(row.get("failure_code") or "")
+        code = _effective_failure_code(row)
         year, filename = _year(source), Path(source).name
         contract = row.get("contract_id") or row.get("source_worksheets") or ""
         route = row.get("migration_route") or "Legacy migration"
@@ -665,7 +683,7 @@ def build_progress_tracker(register: Path, data_root: Path, output: Path) -> Pat
 
     blockers = book.create_sheet("Primary Causes")
     blockers.append(("Cause / status", "Jobs", "Suggested discussion"))
-    causes = Counter(str(row.get("failure_code") or row.get("status") or "Unknown") for row in jobs)
+    causes = Counter(_effective_failure_code(row) or str(row.get("status") or "Unknown") for row in jobs)
     for code, count in causes.most_common():
         blockers.append((code, count, _action("FAILED_VALIDATION" if code.endswith("INCOMPLETE") or code == "TARGET_SCHEMA_CONSISTENCY_FAILURE" else "", code)))
     _style_table(blockers, [48, 14, 90])

@@ -247,6 +247,24 @@ def compact_filename(value: Any, fallback: str, limit: int = 36) -> str:
     return f"{cleaned[:limit-9].rstrip('._-')}__{digest}"
 
 
+def effective_failure_code(job: dict[str, Any]) -> str | None:
+    """Older target registers called performance-only failures consistency failures."""
+    code = job.get("failure_code")
+    if code != "TARGET_SCHEMA_CONSISTENCY_FAILURE" or job.get("migration_route") != "TARGET_SCHEMA_CALCULATION_ONLY":
+        return code
+    audit = safe_path(job.get("audit_workbook"))
+    if audit is None:
+        return code
+    result_path = audit.parent / "logs" / "target_result.json"
+    try:
+        result = json.loads(result_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return code
+    if "consistency_issues" in result and not result["consistency_issues"]:
+        return "PERFORMANCE_OUTPUT_INCOMPLETE"
+    return code
+
+
 def workbook_sheet_names(path: Path | None) -> list[str]:
     if path is None or not path.is_file():
         return []
@@ -292,7 +310,8 @@ class MigrationRepository:
                 job["source_exists"] = bool((path := safe_path(job.get("source_workbook"))) and path.is_file())
                 job["output_exists"] = bool((path := safe_path(job.get("output_workbook"))) and path.is_file())
                 job["audit_exists"] = bool((path := safe_path(job.get("audit_workbook"))) and path.is_file())
-                job["primary_cause"] = job.get("primary_cause") or job.get("failure_code")
+                job["effective_failure_code"] = effective_failure_code(job)
+                job["primary_cause"] = job.get("primary_cause") or job["effective_failure_code"]
                 if not job["primary_cause"] and job.get("status") == "PASSED_WITH_REVIEW" and job["audit_exists"]:
                     try:
                         audit = load_workbook(safe_path(job.get("audit_workbook")), read_only=True, data_only=True)
@@ -320,7 +339,7 @@ class MigrationRepository:
     def summary(self) -> dict[str, Any]:
         jobs = self._load_jobs()
         status_counts = Counter(str(job.get("status") or "UNKNOWN") for job in jobs)
-        failure_counts = Counter(str(job.get("failure_code") or "None") for job in jobs)
+        failure_counts = Counter(str(job.get("effective_failure_code") or "None") for job in jobs)
         year_counts: Counter[str] = Counter()
         for job in jobs:
             source = str(job.get("source_workbook") or "")
@@ -789,7 +808,7 @@ class MigrationRepository:
             summary.append([
                 outcome_category(job.get("status")), job.get("source_year"), job.get("source_type"),
                 job.get("source_file"), job.get("contract_id"), job.get("status"),
-                job.get("source_rows"), job.get("output_rows"), job.get("review_count"), job.get("failure_code"),
+                job.get("source_rows"), job.get("output_rows"), job.get("review_count"), job.get("effective_failure_code") or job.get("failure_code"),
             ])
 
         findings_sheet = workbook.create_sheet("Findings")
