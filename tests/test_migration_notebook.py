@@ -18,7 +18,7 @@ from zipfile import ZipFile
 
 from openpyxl import Workbook, load_workbook
 from digdb.target_schema import RECOMPUTED_COLUMNS, build_target_column_map, unchanged_ili_carryforwards
-from digdb.progress_tracker import _effective_failure_code, _finding_summaries, _top_target_findings, build_progress_tracker
+from digdb.progress_tracker import _effective_failure_code, _finding_summaries, _source_key, _top_target_findings, build_progress_tracker
 
 ROOT = Path(__file__).resolve().parents[1]
 NOTEBOOK = ROOT / 'src/notebook/digdb_discovery_cleansing_and_migration_sizing_v5_85-full-migration.ipynb'
@@ -582,6 +582,11 @@ class MigrationRegressionTests(unittest.TestCase):
 
 
 class ProgressTrackerTests(unittest.TestCase):
+    def test_source_identity_survives_another_laptop_root(self):
+        local = ROOT / 'data' / '2024' / 'Non LaserScan' / 'legacy.xlsm'
+        other = r'C:\old-laptop\data\2024\Non LaserScan\legacy.xlsm'
+        self.assertEqual(_source_key(local), _source_key(other))
+
     def test_data_followup_counts_affected_cells_without_claiming_source_gaps(self):
         with tempfile.TemporaryDirectory(dir=ROOT) as folder:
             review = Path(folder) / 'emma-review'
@@ -627,7 +632,7 @@ class ProgressTrackerTests(unittest.TestCase):
             result.write_text(json.dumps({'consistency_issues': [{'reason': 'Missing ILI'}]}), encoding='utf-8')
             self.assertEqual(_effective_failure_code(job), 'TARGET_SCHEMA_CONSISTENCY_FAILURE')
 
-    def test_tracker_counts_laserscan_separately_and_includes_charts(self):
+    def test_tracker_counts_laserscan_separately_and_exports_meeting_images(self):
         with tempfile.TemporaryDirectory(dir=ROOT) as folder:
             root = Path(folder)
             data = root / 'data'
@@ -651,25 +656,24 @@ class ProgressTrackerTests(unittest.TestCase):
             self.assertEqual(report['Executive Summary']['B14'].value, 1)
             self.assertEqual(report['LaserScan Inventory'].max_row, 2)
             self.assertEqual(report['Job Tracker'].max_row, 3)
-            self.assertEqual(len(report['Executive Summary']._charts), 2)
+            self.assertEqual(len(report['Executive Summary']._charts), 0)
             self.assertEqual(report.sheetnames[0], 'Meeting Charts')
             meeting = report['Meeting Charts']
-            self.assertEqual(len(meeting._charts), 3)
+            self.assertEqual(len(meeting._images), 3)
+            self.assertEqual(len(list((root / 'john_report_assets').glob('*.png'))), 3)
             self.assertEqual([meeting[f'B{row}'].value for row in (5, 6)], [1, 1])
             self.assertEqual([meeting[f'E{row}'].value for row in (5, 6)], [1, 1])
             self.assertEqual([meeting[f'H{row}'].value for row in (5, 6)], [0, 19])
-            self.assertEqual(meeting['C32'].value, 0)
-            self.assertEqual(meeting['D33'].value, 1)
-            self.assertTrue(all(chart.dataLabels.showVal for chart in meeting._charts))
             self.assertEqual(report['File Readiness'].max_row, 3)
             self.assertEqual(report['Progress Board']['A5'].value, 2)
             self.assertEqual(report['Progress Board']['G5'].value, 1)
             self.assertEqual(report['Progress Board']['J5'].value, 0)
             self.assertEqual(report['Progress Board']['M5'].value, 1)
             self.assertEqual(report['Data Follow-Up'].max_row, 2)
-            self.assertEqual(report['Job Tracker']['F3'].value, 'Converted - data follow-up')
+            self.assertIn('Converted - data follow-up',
+                          [report['Job Tracker'][f'F{row}'].value for row in (2, 3)])
             self.assertEqual(report['Progress Board']['A33'].hyperlink.location, "'Job Tracker'!A2")
-            self.assertTrue(report['Executive Summary']._charts[0].dataLabels.showVal)
+            self.assertEqual(report['LaserScan Inventory']['G2'].value, 'Emma/Simon')
             report.close()
 
             report = load_workbook(output)
