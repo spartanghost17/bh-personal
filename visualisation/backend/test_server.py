@@ -213,11 +213,12 @@ class RepositoryTests(unittest.TestCase):
             emma_root = repository.build_emma_review_tree(root / "emma-review")
             source_folder = emma_root / "non-laserscan" / "failed" / "2023" / "example"
             contract_folder = source_folder / "TEST_01A"
-            self.assertTrue((source_folder / "example.xlsm").is_file())
+            self.assertTrue((contract_folder / "example.xlsm").is_file())
             self.assertTrue((contract_folder / "TEST_01A_migration_findings.xlsx").is_file())
-            self.assertTrue((contract_folder / "migrated__migrated.xlsm").is_file())
+            self.assertTrue((contract_folder / "TEST_01A_corr_mfl.xlsm").is_file())
+            self.assertTrue((source_folder / "TEST_01B" / "example.xlsm").is_file())
             self.assertTrue((source_folder / "TEST_01B" / "TEST_01B_migration_findings.xlsx").is_file())
-            self.assertEqual(len(list(source_folder.glob("*.xlsm"))), 1)
+            self.assertEqual(list(source_folder.glob("*.xlsm")), [])
             self.assertEqual(list(emma_root.rglob("*.csv")), [])
             self.assertTrue((emma_root / "DIGDB_migration_handoff.xlsx").is_file())
 
@@ -228,6 +229,27 @@ class RepositoryTests(unittest.TestCase):
             repository.build_emma_review_tree(emma_root)
             self.assertFalse((source_folder / "TEST_01B").exists())
             self.assertTrue((emma_root / "non-laserscan" / "success" / "2023" / "example" / "TEST_01B" / "TEST_01B_migration_findings.xlsx").is_file())
+
+    def test_emma_package_keeps_original_and_derived_when_names_collide(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "data" / "2025" / "Non LaserScan" / "TEST_01A_corr_mfl.xlsm"
+            source.parent.mkdir(parents=True)
+            Workbook().save(source)
+            migrated = root / "template_review.xlsm"
+            Workbook().save(migrated)
+            register = root / "register.xlsx"
+            book = Workbook()
+            sheet = book.active
+            sheet.title = "Contract Register"
+            sheet.append(["contract_id", "status", "source_workbook", "output_workbook"])
+            sheet.append(["TEST_01A", "PASSED_WITH_REVIEW", str(source), str(migrated)])
+            book.save(register)
+            package = MigrationRepository(register).build_emma_review_tree(root / "emma-review")
+            folder = package / "non-laserscan" / "business-review" / "2025" / "TEST_01A_corr_mfl" / "TEST_01A"
+            self.assertTrue((folder / "original__TEST_01A_corr_mfl.xlsm").is_file())
+            self.assertTrue((folder / "TEST_01A_corr_mfl.xlsm").is_file())
+            self.assertTrue((folder / "TEST_01A_migration_findings.xlsx").is_file())
 
 
 if __name__ == "__main__":

@@ -244,7 +244,7 @@ def outcome_category(status: Any) -> str:
 def emma_outcome_slug(status: Any) -> str | None:
     return {
         "Succeeded": "success",
-        "Needs approval": "review-required",
+        "Needs approval": "business-review",
         "Failed": "failed",
     }.get(outcome_category(status))
 
@@ -1023,17 +1023,17 @@ class MigrationRepository:
             source_groups.setdefault(group, set()).add(source_value)
             contract = compact_filename(job.get("contract_id") or job.get("source_file"), "unknown-contract")
             output_path = safe_path(job.get("output_workbook"))
-            output_name = (f"migrated__{safe_filename(output_path.stem, 'migrated')[:44].rstrip('._-')}{output_path.suffix.lower()}"
-                           if output_path else "")
+            output_name = f"{contract}_corr_mfl{output_path.suffix.lower()}" if output_path else ""
             finding_name = f"{contract}_migration_findings.xlsx"
-            tail_length = max(len(source_path.name) if source_path else 0,
-                              len(contract) + 1 + max(len(output_name), len(finding_name)) + 4)
+            # Each descendant carries its own original. Reserve enough space for
+            # the contract folder and the longest of its three filenames.
+            original_length = len(source_path.name) + 10 if source_path else 0
+            tail_length = len(contract) + 5 + max(original_length, len(output_name), len(finding_name))
             parent = staging / type_name / outcome / year
             limit = 250 - len(str(parent)) - 2 - tail_length
             key = (*group, source_value)
             source_limits[key] = min(source_limits.get(key, 110), limit)
         used_contracts: Counter[tuple[str, str, str, str, str]] = Counter()
-        copied_sources: set[Path] = set()
         for index, job in enumerate(jobs, 1):
             outcome = emma_outcome_slug(job.get("status"))
             if outcome is None:
@@ -1055,17 +1055,22 @@ class MigrationRepository:
             source_name = bounded_migration_folder_name(source_name, source_limits[(*source_key, source_value)])
             source_folder = staging / type_name / outcome / year / source_name
             source_folder.mkdir(parents=True, exist_ok=True)
-            if source_path and source_path.is_file() and source_folder not in copied_sources:
-                shutil.copy2(source_path, source_folder / source_path.name)
-                copied_sources.add(source_folder)
             contract_key = (type_name, outcome, year, source_name, contract)
             used_contracts[contract_key] += 1
             folder_name = contract if used_contracts[contract_key] == 1 else f"{contract[:100]}__{used_contracts[contract_key]}"
             folder = source_folder / folder_name
             folder.mkdir(parents=True, exist_ok=True)
             output_path = safe_path(job.get("output_workbook"))
+            output_name = f"{contract}_corr_mfl{output_path.suffix.lower()}" if output_path else ""
+            if source_path and source_path.is_file():
+                # An existing new-correlation source can already have the exact
+                # derived filename. Keep the derived name stable and distinguish
+                # the original only for that collision.
+                original_name = (f"original__{source_path.name}"
+                                 if source_path.name.casefold() == output_name.casefold()
+                                 else source_path.name)
+                shutil.copy2(source_path, folder / original_name)
             if output_path and output_path.is_file():
-                output_name = f"migrated__{safe_filename(output_path.stem, 'migrated')[:44].rstrip('._-')}{output_path.suffix.lower()}"
                 shutil.copy2(output_path, folder / output_name)
             rows = self.export_rows_for_job(job)
             all_findings.extend(rows)
@@ -1077,8 +1082,9 @@ class MigrationRepository:
         )
         (staging / "README.txt").write_text(
             "DIGDB Emma review package\n\n"
-            "Folders are organised as <file-type>/<success|review-required|failed>/<year>/<original-file-name>/<contract>.\n"
-            "The original workbook is stored once in its original-file-name folder. Each contract folder contains the migrated workbook when available and a styled findings workbook.\n"
+            "Folders are organised as <file-type>/<success|business-review|failed>/<year>/<original-file-name>/<contract>.\n"
+            "Each contract folder contains the original workbook, its migrated workbook when available, and a styled .xlsx findings workbook.\n"
+            "If the original and migrated filenames would collide, the original is prefixed original__.\n"
             "Very long folder names are shortened with a stable hash to keep Windows paths usable.\n"
             "Open DIGDB_migration_handoff.xlsx for the complete filterable register.\n",
             encoding="utf-8",
