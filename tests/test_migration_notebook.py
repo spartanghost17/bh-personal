@@ -151,6 +151,70 @@ class MigrationRegressionTests(unittest.TestCase):
         self.assertTrue(derived)
         self.assertTrue(all(plan['writes'][(row, 83)]['value'] == 'Measurements' for row, _ in derived))
 
+    def test_emma_453821_08b_location_alias_is_normalized_before_poi(self):
+        source = ROOT / 'data/2025/Non-LaserScan/New correlation/453821_CRC_corr_mfl (Stage 1) _Updated with HydroForm.xlsm'
+        groups = self.ns['extract_source'](source, self.authorities)['target_sheets']
+        records = next(group['records'] for group in groups if group['contract_id'] == '453821_08B')
+        plan = self.ns['plan_target_schema'](records, self.authorities)
+        self.assertEqual(records[0].bindings[28], 27)
+        self.assertEqual(records[0].values[26], 'EXT')
+        self.assertEqual(plan['writes'][(6, 28)]['value'], 'External')
+        self.assertEqual(plan['writes'][(9, 28)]['value'], 'Internal')
+        audit = next(item for item in plan['audit'] if item['target_row'] == 6 and item['target_col'] == 28)
+        self.assertEqual((audit['old_value'], audit['expected_value'], audit['treatment']),
+                         ('EXT', 'External', 'TARGET_LOCATION_NORMALISATION'))
+        # AI is populated by the Excel control, so use its saved category to
+        # exercise the PDF POI rule after the input plan is complete.
+        values = [plan['writes'].get((6, col), {}).get('value') for col in range(1, 96)]
+        values[34] = 'GC'
+        initial, _ = self.ns['evaluate_performance'](values, False, .8)
+        reassessed, _ = self.ns['evaluate_performance'](values, True, .8)
+        self.assertEqual(initial[1], 1)
+        self.assertEqual(reassessed[1], 1)
+        values[27] = 'EXT'  # The rule remains safe if an older file bypasses the planner.
+        self.assertEqual(self.ns['evaluate_performance'](values, False, .8)[0][1], 1)
+
+    def test_unrecognized_target_location_is_blank_and_traceable(self):
+        source = ROOT / 'data/2025/Non-LaserScan/New correlation/453821_CRC_corr_mfl (Stage 1) _Updated with HydroForm.xlsm'
+        groups = self.ns['extract_source'](source, self.authorities)['target_sheets']
+        record = next(group['records'][0] for group in groups if group['contract_id'] == '453821_08B')
+        values = list(record.values)
+        values[record.bindings[28]-1] = 'OUTSIDE-ish'
+        plan = self.ns['plan_target_schema']([replace(record, values=tuple(values))], self.authorities)
+        self.assertIsNone(plan['writes'][(6, 28)]['value'])
+        self.assertTrue(any(item['issue_code'] == 'TARGET_DROPDOWN_REVIEW_REQUIRED'
+                            and item['source_column'] == 27 and item['target_col'] == 28
+                            for item in plan['reviews']))
+
+    def test_existing_target_approved_feature_codes_use_subclassification_dropdown(self):
+        source = ROOT / 'data/2025/Non-LaserScan/New correlation/453821_CRC_corr_mfl (Stage 1) _Updated with HydroForm.xlsm'
+        groups = self.ns['extract_source'](source, self.authorities)['target_sheets']
+        record = next(group['records'][0] for group in groups if group['contract_id'] == '453821_08B')
+        values = list(record.values)
+        values[record.bindings[18]-1] = 'EXT ML'
+        values[record.bindings[41]-1] = 'EXT ML'
+        plan = self.ns['plan_target_schema']([replace(record, values=tuple(values))], self.authorities)
+        self.assertEqual(plan['writes'][(6, 18)]['value'], 'Metal Loss')
+        self.assertEqual(plan['writes'][(6, 41)]['value'], 'Metal Loss')
+        values[record.bindings[18]-1] = 'Unmapped feature'
+        plan = self.ns['plan_target_schema']([replace(record, values=tuple(values))], self.authorities)
+        self.assertIsNone(plan['writes'][(6, 18)]['value'])
+        self.assertTrue(any(item['issue_code'] == 'TARGET_DROPDOWN_REVIEW_REQUIRED'
+                            and item['target_col'] == 18 for item in plan['reviews']))
+
+    def test_existing_target_rca_category_conflict_uses_approved_pair_and_records_source(self):
+        source = ROOT / 'data/2025/Non-LaserScan/New correlation/453821_CRC_corr_mfl (Stage 1) _Updated with HydroForm.xlsm'
+        groups = self.ns['extract_source'](source, self.authorities)['target_sheets']
+        record = next(group['records'][0] for group in groups if group['contract_id'] == '453821_08B')
+        values = list(record.values)
+        values[record.bindings[83]-1] = 'People'
+        values[record.bindings[84]-1] = 'TOL'
+        plan = self.ns['plan_target_schema']([replace(record, values=tuple(values))], self.authorities)
+        self.assertEqual(plan['writes'][(6, 84)]['value'], 'TOL')
+        self.assertEqual(plan['writes'][(6, 83)]['value'], 'Measurements')
+        self.assertTrue(any(item['issue_code'] == 'RCA_CATEGORY_CORRECTED_FROM_ERROR'
+                            and item['source_value'] == 'People' for item in plan['reviews']))
+
     def test_existing_target_blank_period_uses_ili_receive_date(self):
         source = ROOT / 'data/2024/Non LaserScan/New Correlation/451252_20A_corr_mfl.xlsm'
         record = self.ns['extract_source'](source, self.authorities)['target_sheets'][0]['records'][0]
@@ -548,6 +612,26 @@ class MigrationRegressionTests(unittest.TestCase):
         row[34] = None
         self.assertIn(None, self.ns['evaluate_performance'](row, False, .8)[0])
 
+    def test_missing_feature_or_unknown_idod_does_not_invent_poi(self):
+        row = self.feature_row()
+        row[17] = None
+        self.assertEqual(self.ns['evaluate_performance'](row, False, .8)[0], (None, None, None))
+        row = self.feature_row()
+        row[27] = 'unrecognised location'
+        self.assertEqual(self.ns['evaluate_performance'](row, False, .8)[0][1], None)
+
+    def test_genuine_poi_location_mismatch_is_explained(self):
+        row = self.feature_row()
+        row[27] = 'Internal'
+        initial, evidence = self.ns['evaluate_performance'](row, False, .8)
+        self.assertEqual(initial[1], 0)
+        self.assertIn('AB/AY ID/OD differ', evidence['poi_reason'])
+        row[27] = 'External'
+        row[69] = 'Internal'
+        reassessed, evidence = self.ns['evaluate_performance'](row, True, .8)
+        self.assertEqual(reassessed[1], 0)
+        self.assertIn('AB/BR ID/OD differ', evidence['poi_reason'])
+
     def test_backend_certainty_is_always_80_percent(self):
         row = self.feature_row()
         self.assertEqual(self.ns['certainty_for_matrix']({6:row}), .8)
@@ -704,6 +788,7 @@ class MigrationRegressionTests(unittest.TestCase):
                                          extract_source=lambda *_:stage,run_excel_job=writer)):
                 fingerprint=self.ns['fingerprint'](source)
                 cached=dict(source_workbook=str(source),contract_id=base.contract_id,status='PASSED',
+                            notebook_version=self.ns['NOTEBOOK_VERSION'],
                             fingerprint=fingerprint,output_digest=self.ns['file_digest'](output),
                             output_workbook=str(output),audit_workbook=str(audit))
                 self.ns['atomic_json'](output_root/'checkpoint.json',{str(source.resolve())+'|'+base.contract_id:cached})
