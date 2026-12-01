@@ -88,7 +88,7 @@ class MigrationRegressionTests(unittest.TestCase):
         source = ROOT / 'data/2024/Non LaserScan/New Correlation/451252_20A_corr_mfl.xlsm'
         record = self.ns['extract_source'](source, self.authorities)['target_sheets'][0]['records'][0]
         values, labels = list(record.values), list(record.unit_labels)
-        cases = ((23, 2, '(ft)', 609.6), (40, 100, '(ft)', 30.48),
+        cases = ((23, 2, '(ft)', 609.6), (29, .2, '(in)', 5.08), (40, 100, '(ft)', 30.48),
                  (45, 5, 'ft/s', 1.524), (47, 10, 'ft', 3.048),
                  (59, .2, '(in)', 5.08))
         for target_col, source_value, unit_label, _ in cases:
@@ -120,6 +120,23 @@ class MigrationRegressionTests(unittest.TestCase):
         self.assertEqual(item['source_column'], native)
         self.assertEqual(item['old_value'], raw)
         self.assertEqual(item['treatment'], 'SOURCE_COLUMN_UNIT_CONVERSION')
+
+    def test_depth_button_result_takes_priority_when_raw_mm_is_available(self):
+        source = ROOT / 'data/2024/Non LaserScan/New Correlation/453187_06A_corr_mfl.xlsm'
+        record = self.ns['extract_source'](source, self.authorities)['target_sheets'][0]['records'][0]
+        values = list(record.values)
+        values[record.bindings[30]-1] = 99
+        values[record.bindings[31]-1] = 99
+        plan = self.ns['plan_target_schema']([replace(record, values=tuple(values))], self.authorities)
+        self.assertEqual(plan['writes'][(6, 30)]['value'], 99)
+        saved = [None] * 95
+        saved[29] = saved[30] = 42.8
+        self.ns['reconcile_depth_button_outputs'](plan, {6: saved})
+        for col in (30, 31):
+            self.assertEqual(plan['writes'][(6, col)]['value'], 42.8)
+            audit = next(x for x in plan['audit'] if x['target_row'] == 6 and x['target_col'] == col)
+            self.assertEqual(audit['old_value'], 99)
+            self.assertEqual(audit['treatment'], 'TEMPLATE_DEPTH_BUTTON')
 
     def test_existing_target_dates_are_calendar_dates_before_excel_write(self):
         source = ROOT / 'data/2024/Non LaserScan/Kinder Morgan/KMI 2024 Annual Performance_corr_mfl.xlsm'
@@ -201,6 +218,28 @@ class MigrationRegressionTests(unittest.TestCase):
         self.assertIsNone(plan['writes'][(6, 18)]['value'])
         self.assertTrue(any(item['issue_code'] == 'TARGET_DROPDOWN_REVIEW_REQUIRED'
                             and item['target_col'] == 18 for item in plan['reviews']))
+
+    def test_feature_mapping_applies_nde_and_ili_contexts_without_overwriting_conflicts(self):
+        source = ROOT / 'data/2025/Non-LaserScan/New correlation/453821_CRC_corr_mfl (Stage 1) _Updated with HydroForm.xlsm'
+        groups = self.ns['extract_source'](source, self.authorities)['target_sheets']
+        record = next(group['records'][0] for group in groups if group['contract_id'] == '453821_08B')
+        values = list(record.values)
+        for col, value in ((18, 'Dent with Gouge'), (19, None), (41, 'EXT ML w/ DENT'),
+                           (42, None), (51, None)):
+            values[record.bindings[col]-1] = value
+        plan = self.ns['plan_target_schema']([replace(record, values=tuple(values))], self.authorities)
+        self.assertEqual(plan['writes'][(6, 18)]['value'], 'Dent')
+        self.assertEqual(plan['writes'][(6, 19)]['value'], 'Gouging')
+        self.assertEqual(plan['writes'][(6, 41)]['value'], 'Metal Loss')
+        self.assertEqual(plan['writes'][(6, 42)]['value'], 'Dent')
+        self.assertEqual(plan['writes'][(6, 51)]['value'], 'External')
+        self.assertFalse(any(x['issue_code'] == 'FEATURE_MAPPING_SOURCE_CONFLICT' and x['target_col'] == 19
+                             for x in plan['reviews']))
+        values[record.bindings[42]-1] = 'Arc Strike'
+        plan = self.ns['plan_target_schema']([replace(record, values=tuple(values))], self.authorities)
+        self.assertEqual(plan['writes'][(6, 42)]['value'], 'Arc Strike')
+        self.assertTrue(any(x['issue_code'] == 'FEATURE_MAPPING_SOURCE_CONFLICT' and x['target_col'] == 42
+                            for x in plan['reviews']))
 
     def test_existing_target_rca_category_conflict_uses_approved_pair_and_records_source(self):
         source = ROOT / 'data/2025/Non-LaserScan/New correlation/453821_CRC_corr_mfl (Stage 1) _Updated with HydroForm.xlsm'
@@ -404,6 +443,20 @@ class MigrationRegressionTests(unittest.TestCase):
         self.assertEqual(review['target_col'],18)
         self.assertEqual(review['source_value'], '  unapproved feature  ')
         self.assertIsNone(plan['writes'][(6,18)]['value'])
+
+    def test_legacy_feature_mapping_uses_context_and_preserves_unit_conversion(self):
+        base = self.stage['contracts']['452055_26B'][0]
+        values = list(base.values)
+        values[base.bindings[18]-1] = 'External Corrosion'
+        values[base.bindings[41]-1] = 'INT ML w/ DENT'
+        plan = self.ns['plan_contract']([replace(base, values=tuple(values))], self.authorities)
+        self.assertEqual(plan['writes'][(6, 18)]['value'], 'Metal Loss')
+        self.assertEqual(plan['writes'][(6, 41)]['value'], 'Metal Loss')
+        self.assertEqual(plan['writes'][(6, 42)]['value'], 'Dent')
+        for target in (36, 37, 59, 60):
+            audit = next(a for a in plan['audit'] if a['target_row'] == 6 and a['target_col'] == target)
+            if audit['old_value'] not in (None, ''):
+                self.assertAlmostEqual(plan['writes'][(6, target)]['value'], float(audit['old_value']) * 25.4)
 
     def test_hidden_rows_and_blank_gaps_are_not_dropped(self):
         base = self.stage['contracts']['452055_26B'][0]

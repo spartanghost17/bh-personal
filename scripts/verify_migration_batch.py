@@ -53,7 +53,7 @@ if not sample_limit and not source_filter and not allow_partial and expected_sou
                          f"extra={actual_sources - expected_sources}")
 
 target_units = {
-    **{col: "mm" for col in (23, 26, 32, 33, 36, 37, 50, 55, 56, 59, 60, 69, 74, 75, 77, 78)},
+    **{col: "mm" for col in (23, 26, 29, 32, 33, 36, 37, 50, 55, 56, 59, 60, 69, 74, 75, 77, 78)},
     40: "m", 45: "m/s", 47: "m",
 }
 defect_fields = {36: "length", 37: "width", 59: "length", 60: "width",
