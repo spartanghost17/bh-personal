@@ -84,6 +84,27 @@ class MigrationRegressionTests(unittest.TestCase):
         self.assertTrue(all({record.contract_id for record in group['records']} ==
                             {group['contract_id']} for group in groups))
 
+    def test_target_schema_general_format_clock_fraction_feeds_orientation_button(self):
+        source = ROOT / 'data/2024/Non LaserScan/New Correlation/451252_20A_corr_mfl.xlsm'
+        record = self.ns['extract_source'](source, self.authorities)['target_sheets'][0]['records'][0]
+        values = list(record.values)
+        values[record.bindings[48]-1] = 80 / 1440
+        plan = self.ns['plan_target_schema']([replace(record, values=tuple(values))], self.authorities)
+        self.assertEqual(plan['writes'][(6, 48)]['value'], '01:20')
+        item = next(item for item in plan['audit'] if item['target_row'] == 6 and item['target_col'] == 48)
+        self.assertEqual(item['treatment'], 'EXCEL_TIME_FRACTION_TO_HHMM')
+
+    def test_target_schema_optional_report_note_is_audited_without_business_review(self):
+        source = ROOT / 'data/2024/Non LaserScan/New Correlation/451252_20A_corr_mfl.xlsm'
+        record = self.ns['extract_source'](source, self.authorities)['target_sheets'][0]['records'][0]
+        values = list(record.values)
+        values[record.bindings[12]-1] = 'To be issued'
+        plan = self.ns['plan_target_schema']([replace(record, values=tuple(values))], self.authorities)
+        self.assertIsNone(plan['writes'][(6, 12)]['value'])
+        self.assertTrue(any(note['issue_code'] == 'OPTIONAL_DATE_SOURCE_NOTE'
+                            and note['source_value'] == 'To be issued' for note in plan['operational_notes']))
+        self.assertFalse(any(item.get('target_col') == 12 for item in plan['reviews']))
+
     def test_existing_target_measurements_follow_each_source_column_unit(self):
         source = ROOT / 'data/2024/Non LaserScan/New Correlation/451252_20A_corr_mfl.xlsm'
         record = self.ns['extract_source'](source, self.authorities)['target_sheets'][0]['records'][0]
@@ -120,6 +141,14 @@ class MigrationRegressionTests(unittest.TestCase):
         self.assertEqual(item['source_column'], native)
         self.assertEqual(item['old_value'], raw)
         self.assertEqual(item['treatment'], 'SOURCE_COLUMN_UNIT_CONVERSION')
+
+    def test_mislabeled_new_schema_mils_and_inches_are_flagged_without_guessing(self):
+        source = ROOT / 'data/2025/Non-LaserScan/New correlation/451622_20D_corr_mfl.xlsm'
+        record = self.ns['extract_source'](source, self.authorities)['target_sheets'][0]['records'][0]
+        self.assertIn('mils/inches', self.ns['source_unit_contradiction'](record))
+        values = list(record.values)
+        values[record.bindings[29]-1] = .154
+        self.assertIsNone(self.ns['source_unit_contradiction'](replace(record, values=tuple(values))))
 
     def test_depth_button_result_takes_priority_when_raw_mm_is_available(self):
         source = ROOT / 'data/2024/Non LaserScan/New Correlation/453187_06A_corr_mfl.xlsm'
@@ -586,6 +615,46 @@ class MigrationRegressionTests(unittest.TestCase):
         self.assertEqual(plan['writes'][(6,2)]['value'],datetime(2023,10,1))
         self.assertFalse(any(r['issue_code']=='PERIOD_AUTHORITY_CONFLICT' for r in plan['reviews']))
 
+    def test_quarter_with_nondate_annotation_is_mapped_and_reviewable(self):
+        value = 'Q4_2024 (Ruled out JM - Dec19)'
+        self.assertEqual(self.ns['parse_period'](value), datetime(2024, 10, 1))
+        self.assertEqual(self.ns['transform_value']('period', value, 'Period', {}, {})[1],
+                         'PERIOD_ANNOTATION_IGNORED')
+        record = self.stage['contracts']['452055_26B'][0]
+        values = list(record.values)
+        values[record.bindings[2]-1] = value
+        plan = self.ns['plan_contract']([replace(record, values=tuple(values))], self.authorities)
+        self.assertEqual(plan['writes'][(6, 2)]['value'], datetime(2024, 10, 1))
+        self.assertTrue(any(item['issue_code'] == 'PERIOD_ANNOTATION_IGNORED'
+                            and item['source_value'] == value for item in plan['reviews']))
+        with self.assertRaises(self.ns['MigrationFailure']):
+            self.ns['parse_period']('Q4_2024 (Q1_2025)')
+
+    def test_mfl4_auto_pod_band_follows_section_heading_when_row_label_conflicts(self):
+        specs = [item for item in self.ns['load_pod_specs']()
+                 if item['section'] == 'MFL4 AUTO Specs 6-30 in']
+        self.assertTrue(specs)
+        self.assertTrue(all(item['band'] == (6, 56) and item['band_label_conflict']
+                            and item['band_override_applied'] for item in specs))
+        shr_plus = [item for item in self.ns['load_pod_specs']()
+                    if item['section'] == 'MFL SHR+ MANUAL Specs 6-56 in']
+        self.assertGreater(len({item['band'] for item in shr_plus}), 1)
+        self.assertFalse(any(item['band_label_conflict'] for item in shr_plus))
+        vectra_hd = [item for item in self.ns['load_pod_specs']()
+                     if item['section'] == 'VECTRA HD MANUAL Specs 6-48 in']
+        self.assertTrue(all(item['band'] == (6, 56) and not item['band_override_applied']
+                            for item in vectra_hd))
+        values = [None] * 95
+        for col, value in {8: 'MFL4', 10: 6.625, 17: 'Seamless', 18: 'Metal Loss',
+                           31: 20, 35: 'PT', 52: 'MFL - HR', 53: 'Auto'}.items():
+            values[col-1] = value
+        self.assertEqual(self.ns['minimum_depth'](values, 20, 'ML'), 13)
+        self.assertIn('6-30', self.ns['spec_band_review'](values))
+        values[9] = 20
+        self.assertIsNone(self.ns['spec_band_review'](values))
+        values[9] = 36
+        self.assertIn('12-56', self.ns['spec_band_review'](values))
+
     def test_year_only_uses_reviewable_january_and_blank_uses_ili_receive_month(self):
         fallback=datetime(2024,3,29)
         self.assertEqual(self.ns['parse_period'](2023,fallback),datetime(2023,1,1))
@@ -618,6 +687,8 @@ class MigrationRegressionTests(unittest.TestCase):
     def test_report_dates_never_depend_on_excel_locale_or_year_cutoff(self):
         self.assertEqual(self.ns['transform_value']('nde_report_date',None,'NDE Report Date',{}, {})[0], None)
         self.assertEqual(self.ns['transform_value']('ili_report_date',None,'ILI Report Date',{}, {})[0], None)
+        optional = self.ns['transform_value']('ili_report_date', 'No info in oracle', 'ILI Report Date', {}, {})
+        self.assertEqual(optional[:2], (None, 'OPTIONAL_DATE_SOURCE_NOTE'))
         base = self.stage['contracts']['452055_26B'][0]
         headers = list(base.headers)
         headers[base.bindings[13]-1] = ''
@@ -669,6 +740,18 @@ class MigrationRegressionTests(unittest.TestCase):
         self.assertEqual(self.ns['evaluate_performance'](row, False, .8)[0], (1,1,None))
         row[34] = None
         self.assertIn(None, self.ns['evaluate_performance'](row, False, .8)[0])
+
+    def test_missing_peak_pof_explains_upstream_dimensions_and_wall(self):
+        row = self.feature_row()
+        row[34] = 'Missing Info'
+        row[35] = None
+        row[36] = 7
+        row[25] = None
+        _, evidence = self.ns['evaluate_performance'](row, False, .8)
+        self.assertIn('AI NDE Peak POF category', evidence['reason'])
+        self.assertIn('AJ NDE Peak Length', evidence['reason'])
+        self.assertIn('Z Actual Wall Thickness', evidence['reason'])
+        self.assertNotIn('AK NDE Peak Width', evidence['reason'])
 
     def test_missing_feature_or_unknown_idod_does_not_invent_poi(self):
         row = self.feature_row()

@@ -21,6 +21,14 @@ const STATUS_COLORS: Record<string, string> = {
   FAILED_EXECUTION: '#ab73ff',
 }
 
+const statusLabel = (status: string): string => {
+  if (status === 'PASSED') return 'No findings'
+  if (status === 'PASSED_WITH_REVIEW') return 'Review items'
+  if (status === 'FAILED_VALIDATION') return 'Validation gaps'
+  if (status.startsWith('FAILED_')) return 'Conversion error'
+  return status.replaceAll('_', ' ')
+}
+
 interface DashboardProps {
   view: 'overview' | 'files'
   onViewChange: (view: 'overview' | 'files') => void
@@ -83,7 +91,7 @@ export default function Dashboard({ summary, jobs, onInspect, view, onViewChange
       {view === 'overview' && <>
       <Grid container spacing={2}>
         <Grid size={{ xs: 12, sm: 6, lg: 3 }}>
-          <MetricCard label="Converted outputs" value={convertedOutputs} note={`${summary.migrationJobs} eligible jobs | ${clean} clean without review`} />
+          <MetricCard label="Converted outputs" value={convertedOutputs} note={`${summary.migrationJobs} eligible jobs | ${clean} with no findings`} />
         </Grid>
         <Grid size={{ xs: 12, sm: 6, lg: 3 }}>
           <MetricCard label="Rows migrated" value={summary.outputRows.toLocaleString()} note={`${summary.sourceRows.toLocaleString()} accepted source rows`} />
@@ -120,7 +128,7 @@ export default function Dashboard({ summary, jobs, onInspect, view, onViewChange
                   <Chip
                     key={entry.name}
                     size="small"
-                    label={`${entry.name.replaceAll('_', ' ')} \u00b7 ${entry.value}`}
+                    label={`${statusLabel(entry.name)} \u00b7 ${entry.value}`}
                     sx={{ borderLeft: `4px solid ${STATUS_COLORS[entry.name] ?? '#6d8ebd'}` }}
                   />
                 ))}

@@ -104,9 +104,10 @@ class RepositoryTests(unittest.TestCase):
         self.assertNotEqual(first, second)
 
     def test_outcome_category_is_human_readable(self) -> None:
-        self.assertEqual(outcome_category("PASSED"), "Succeeded")
-        self.assertEqual(outcome_category("PASSED_WITH_REVIEW"), "Needs approval")
-        self.assertEqual(outcome_category("FAILED_VALIDATION"), "Failed")
+        self.assertEqual(outcome_category("PASSED"), "No findings")
+        self.assertEqual(outcome_category("PASSED_WITH_REVIEW"), "Review items")
+        self.assertEqual(outcome_category("FAILED_VALIDATION"), "Validation gaps")
+        self.assertEqual(outcome_category("FAILED_TECHNICAL"), "Conversion error")
 
     def test_summary_reads_contract_register(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -211,7 +212,7 @@ class RepositoryTests(unittest.TestCase):
             self.assertEqual(findings.cell(2, headers["Finding code"]).fill.fgColor.rgb, "00FFC7CE")
 
             emma_root = repository.build_emma_review_tree(root / "emma-review")
-            source_folder = emma_root / "non-laserscan" / "failed" / "2023" / "example"
+            source_folder = emma_root / "non-laserscan" / "validation-gaps" / "2023" / "example"
             contract_folder = source_folder / "TEST_01A"
             self.assertTrue((contract_folder / "example.xlsm").is_file())
             self.assertTrue((contract_folder / "TEST_01A_migration_findings.xlsx").is_file())
@@ -228,7 +229,7 @@ class RepositoryTests(unittest.TestCase):
             repository = MigrationRepository(register_path)
             repository.build_emma_review_tree(emma_root)
             self.assertFalse((source_folder / "TEST_01B").exists())
-            self.assertTrue((emma_root / "non-laserscan" / "success" / "2023" / "example" / "TEST_01B" / "TEST_01B_migration_findings.xlsx").is_file())
+            self.assertTrue((emma_root / "non-laserscan" / "no-findings" / "2023" / "example" / "TEST_01B" / "TEST_01B_migration_findings.xlsx").is_file())
 
     def test_emma_package_keeps_original_and_derived_when_names_collide(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -246,7 +247,7 @@ class RepositoryTests(unittest.TestCase):
             sheet.append(["TEST_01A", "PASSED_WITH_REVIEW", str(source), str(migrated)])
             book.save(register)
             package = MigrationRepository(register).build_emma_review_tree(root / "emma-review")
-            folder = package / "non-laserscan" / "business-review" / "2025" / "TEST_01A_corr_mfl" / "TEST_01A"
+            folder = package / "non-laserscan" / "review-items" / "2025" / "TEST_01A_corr_mfl" / "TEST_01A"
             self.assertTrue((folder / "original__TEST_01A_corr_mfl.xlsm").is_file())
             self.assertTrue((folder / "TEST_01A_corr_mfl.xlsm").is_file())
             self.assertTrue((folder / "TEST_01A_migration_findings.xlsx").is_file())

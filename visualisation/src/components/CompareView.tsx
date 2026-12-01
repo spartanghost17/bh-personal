@@ -906,7 +906,7 @@ function IssueInspector({ issue, mapping, mappings, sourceCell, targetCell, curr
   return (
     <Card variant="outlined" className="evidence-inspector">
       <CardContent>
-        <Typography variant="overline" color="warning.main">{issue.kind === 'review' ? 'Business review' : 'Validation finding'}</Typography>
+        <Typography variant="overline" color="warning.main">{issue.kind === 'review' ? 'Review item' : 'Validation gap'}</Typography>
         <Typography variant="h6">{issue.issue_code?.replaceAll('_', ' ') ?? 'Review required'}</Typography>
         <Stack direction="row" gap={0.7} flexWrap="wrap" my={1}>
           {targetCell && <Chip size="small" color="primary" variant="outlined" label={`Migrated link: ${issue.target_header ?? numberToColumn(targetCell.column)} · ${cellLabel(targetCell)}`} />}

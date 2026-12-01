@@ -110,11 +110,13 @@ REVIEW_TARGET_COLUMNS = {
     "PERIOD_INFERRED_FROM_ILI_REPORT_DATE": 2,
     "PERIOD_INFERRED_FROM_ILI_RECEIVE_DATE": 2,
     "PERIOD_YEAR_ONLY_ASSUMED_JANUARY": 2,
+    "PERIOD_ANNOTATION_IGNORED": 2,
 }
 DATE_FALLBACK_CODES = {
     "PERIOD_INFERRED_FROM_ILI_REPORT_DATE",
     "PERIOD_INFERRED_FROM_ILI_RECEIVE_DATE",
     "PERIOD_YEAR_ONLY_ASSUMED_JANUARY",
+    "PERIOD_ANNOTATION_IGNORED",
 }
 
 PERFORMANCE_PREREQUISITES = {
@@ -231,11 +233,13 @@ def source_identity(value: Any) -> dict[str, str | None]:
 def outcome_category(status: Any) -> str:
     value = str(status or "")
     if value == "PASSED":
-        return "Succeeded"
+        return "No findings"
     if value == "PASSED_WITH_REVIEW":
-        return "Needs approval"
+        return "Review items"
+    if value == "FAILED_VALIDATION":
+        return "Validation gaps"
     if value.startswith("FAILED"):
-        return "Failed"
+        return "Conversion error"
     if value.startswith("SKIPPED"):
         return "Skipped"
     return "In progress"
@@ -243,9 +247,10 @@ def outcome_category(status: Any) -> str:
 
 def emma_outcome_slug(status: Any) -> str | None:
     return {
-        "Succeeded": "success",
-        "Needs approval": "business-review",
-        "Failed": "failed",
+        "No findings": "no-findings",
+        "Review items": "review-items",
+        "Validation gaps": "validation-gaps",
+        "Conversion error": "conversion-error",
     }.get(outcome_category(status))
 
 
@@ -258,7 +263,7 @@ def performance_related_columns(evidence: dict[str, Any]) -> list[int]:
     field = str(evidence.get("field") or "")
     reason = str(evidence.get("reason") or "")
     columns = list(PERFORMANCE_PREREQUISITES.get(field, []))
-    for token in re.findall(r"\b(?:AD|AE|AI|AJ|AK|AZ|BR|CB|CC|CD|CF|H|J)\b", reason):
+    for token in re.findall(r"\b(?:AD|AE|AI|AJ|AK|AZ|BR|CB|CC|CD|CF|H|J|Z)\b", reason):
         column = 0
         for character in token:
             column = column * 26 + ord(character) - 64
@@ -889,9 +894,9 @@ class MigrationRepository:
         guide = workbook.create_sheet("How to review", 0)
         guide.append(["DIGDB migration handoff"])
         guide.append(["Colour", "Meaning"])
-        guide.append(["Green", "Migration passed strict validation"])
-        guide.append(["Amber", "A migrated value or file needs business approval"])
-        guide.append(["Red", "Missing or invalid data needs attention"])
+        guide.append(["Green", "Migrated workbook has no recorded validation or review findings"])
+        guide.append(["Amber", "Migrated workbook has review items or provisional decisions"])
+        guide.append(["Red", "Migrated workbook has unresolved validation requirements"])
         guide.append(["Blue", "Source/target cell coordinates for traceability"])
         guide.append([])
         guide.append(["How to use the Findings sheet"])
@@ -907,14 +912,15 @@ class MigrationRepository:
         guide["A9"].alignment = Alignment(wrap_text=True, vertical="top")
         guide.merge_cells("A9:B11")
         if date_rows:
-            guide["A12"] = "Date Fallbacks lists Period dates inferred from a source date or a year-only January assumption. It shows source evidence, the expected date and the saved migrated date."
+            guide["A12"] = "Date Fallbacks lists Period dates inferred from a source date, a year-only January assumption, or an annotated quarter. It shows source evidence, the expected date and the saved migrated date."
             guide["A12"].alignment = Alignment(wrap_text=True, vertical="top")
             guide.merge_cells("A12:B13")
 
         fills = {
-            "Succeeded": PatternFill("solid", fgColor="C6EFCE"),
-            "Needs approval": PatternFill("solid", fgColor="FFEB9C"),
-            "Failed": PatternFill("solid", fgColor="FFC7CE"),
+            "No findings": PatternFill("solid", fgColor="C6EFCE"),
+            "Review items": PatternFill("solid", fgColor="FFEB9C"),
+            "Validation gaps": PatternFill("solid", fgColor="FFC7CE"),
+            "Conversion error": PatternFill("solid", fgColor="D9EAF7"),
             "Skipped": PatternFill("solid", fgColor="D9EAF7"),
         }
         validation_fill = PatternFill("solid", fgColor="FFC7CE")
@@ -1082,7 +1088,8 @@ class MigrationRepository:
         )
         (staging / "README.txt").write_text(
             "DIGDB Emma review package\n\n"
-            "Folders are organised as <file-type>/<success|business-review|failed>/<year>/<original-file-name>/<contract>.\n"
+            "Folders are organised as <file-type>/<no-findings|review-items|validation-gaps|conversion-error>/<year>/<original-file-name>/<contract>.\n"
+            "No findings, review items and validation gaps all contain a saved migrated workbook; a validation gap is not a failed conversion.\n"
             "Each contract folder contains the original workbook, its migrated workbook when available, and a styled .xlsx findings workbook.\n"
             "If the original and migrated filenames would collide, the original is prefixed original__.\n"
             "Very long folder names are shortened with a stable hash to keep Windows paths usable.\n"
