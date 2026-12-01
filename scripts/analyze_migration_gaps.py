@@ -275,7 +275,8 @@ def build(register_path: Path, output_path: Path) -> Path:
                 unit_sheet.append((Path(str(job.get("source_workbook"))).name, job.get("contract_id"),
                                    fields[29].get("source_excel_row"), row_number, kind,
                                    depth, wall, percent, round(computed, 3), round(ratio, 3),
-                                   "Confirm source units; do not infer a conversion" if kind == "Strong unit contradiction"
+                                   ("Inferred mils/inches were converted; confirm source units" if fields[29].get("treatment") == "INFERRED_MILS_TO_MM"
+                                    else "Confirm source units; do not infer a conversion") if kind == "Strong unit contradiction"
                                    else "Check whether reported % reflects an older assessment"))
         affected = defaultdict(set)
         if "Performance Evidence" in audit:

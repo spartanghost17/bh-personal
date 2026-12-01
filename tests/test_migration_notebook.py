@@ -142,10 +142,19 @@ class MigrationRegressionTests(unittest.TestCase):
         self.assertEqual(item['old_value'], raw)
         self.assertEqual(item['treatment'], 'SOURCE_COLUMN_UNIT_CONVERSION')
 
-    def test_mislabeled_new_schema_mils_and_inches_are_flagged_without_guessing(self):
+    def test_mislabeled_new_schema_mils_and_inches_are_converted_with_review(self):
         source = ROOT / 'data/2025/Non-LaserScan/New correlation/451622_20D_corr_mfl.xlsm'
         record = self.ns['extract_source'](source, self.authorities)['target_sheets'][0]['records'][0]
         self.assertIn('mils/inches', self.ns['source_unit_contradiction'](record))
+        plan = self.ns['plan_target_schema']([record], self.authorities)
+        self.assertAlmostEqual(plan['writes'][(6, 26)]['value'], .309 * 25.4)
+        self.assertAlmostEqual(plan['writes'][(6, 29)]['value'], 154 * .0254)
+        self.assertAlmostEqual(plan['writes'][(6, 50)]['value'], .312 * 25.4)
+        self.assertEqual(plan['inferred_unit_rows'], [6])
+        self.assertIn('SOURCE_UNIT_ASSUMPTION_REVIEW_REQUIRED',
+                      {item['issue_code'] for item in plan['reviews']})
+        self.assertEqual(next(item['treatment'] for item in plan['audit'] if item['target_col'] == 29),
+                         'INFERRED_MILS_TO_MM')
         values = list(record.values)
         values[record.bindings[29]-1] = .154
         self.assertIsNone(self.ns['source_unit_contradiction'](replace(record, values=tuple(values))))
