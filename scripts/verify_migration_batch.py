@@ -60,7 +60,7 @@ defect_fields = {36: "length", 37: "width", 59: "length", 60: "width",
                  74: "length", 75: "width"}
 inherited_unit_from = {69: 50, 74: 59, 75: 60, 77: 55, 78: 56}
 factors = {
-    "mm": {"mm": 1, "m": 1000, "in": 25.4, "ft": 304.8},
+    "mm": {"mm": 1, "m": 1000, "in": 25.4, "mil": .0254, "ft": 304.8},
     "m": {"mm": .001, "m": 1, "in": .0254, "ft": .3048},
     "m/s": {"m/s": 1, "ft/s": .3048},
 }
@@ -145,7 +145,8 @@ for source_path, source_jobs in by_source.items():
                     if target_col not in target_units or old in (None, "") or expected in (None, ""):
                         continue
                     if treatment not in {"IMPERIAL_IN_TO_MM", "IMPERIAL_FT_TO_M", "IMPERIAL_FTPS_TO_MPS",
-                                         "SOURCE_COLUMN_UNIT_CONVERSION", "COPIED_TO_TEMPLATE"}:
+                                         "SOURCE_COLUMN_UNIT_CONVERSION", "COPIED_TO_TEMPLATE",
+                                         "INFERRED_MILS_TO_MM", "INFERRED_INCHES_TO_MM"}:
                         continue
                     try:
                         number = float(old)
@@ -154,6 +155,10 @@ for source_path, source_jobs in by_source.items():
                     target_unit = target_units[target_col]
                     if treatment.startswith("IMPERIAL_"):
                         source_unit = "in" if target_unit == "mm" else "ft/s" if target_unit == "m/s" else "ft"
+                    elif treatment == "INFERRED_MILS_TO_MM":
+                        source_unit = "mil"
+                    elif treatment == "INFERRED_INCHES_TO_MM":
+                        source_unit = "in"
                     else:
                         source_unit = str(unit).lower().strip(" ()")
                     if treatment == "COPIED_TO_TEMPLATE" and source_unit in {"target_schema", "target_schema_unlabelled"}:
@@ -190,6 +195,14 @@ for source_path, source_jobs in by_source.items():
                         if not equivalent(unit, actual_label):
                             issue("source_unit_label_mismatch", f"{address}: audit={unit!r}, source label={actual_label!r}")
                         counts["new_schema_conversions"] += 1
+                    elif treatment in {"INFERRED_MILS_TO_MM", "INFERRED_INCHES_TO_MM"}:
+                        if sheet not in unit_rows:
+                            unit_rows[sheet] = next(source_book[sheet].iter_rows(min_row=5, max_row=5,
+                                                                               values_only=True))
+                        actual_label = str(unit_rows[sheet][int(source_col)-1] or "").lower().strip(" ()")
+                        if actual_label != "mm":
+                            issue("inferred_unit_label_mismatch", f"{address}: expected mislabeled mm, found {actual_label!r}")
+                        counts["inferred_unit_measurements"] += 1
                     elif treatment.startswith("IMPERIAL_"):
                         counts["legacy_imperial_conversions"] += 1
                 if "Review Items" in audit_book:
