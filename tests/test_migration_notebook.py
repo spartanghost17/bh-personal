@@ -239,7 +239,12 @@ class MigrationRegressionTests(unittest.TestCase):
         plan = self.ns['plan_target_schema']([replace(record, values=tuple(values))], self.authorities)
         self.assertEqual(plan['writes'][(6, 42)]['value'], 'Arc Strike')
         self.assertTrue(any(x['issue_code'] == 'FEATURE_MAPPING_SOURCE_CONFLICT' and x['target_col'] == 42
-                            for x in plan['reviews']))
+                            and x['source_value'] == 'Arc Strike' for x in plan['reviews']))
+        values[record.bindings[41]-1] = 'INT ML'
+        values[record.bindings[51]-1] = 'EXT'
+        plan = self.ns['plan_target_schema']([replace(record, values=tuple(values))], self.authorities)
+        self.assertTrue(any(x['issue_code'] == 'FEATURE_MAPPING_SOURCE_CONFLICT' and x['target_col'] == 51
+                            and x['source_value'] == 'EXT' for x in plan['reviews']))
 
     def test_existing_target_rca_category_conflict_uses_approved_pair_and_records_source(self):
         source = ROOT / 'data/2025/Non-LaserScan/New correlation/453821_CRC_corr_mfl (Stage 1) _Updated with HydroForm.xlsm'
