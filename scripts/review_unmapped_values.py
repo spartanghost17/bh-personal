@@ -133,13 +133,19 @@ def build(register, output):
             totals["Skipped jobs"] += 1
             continue
         audit = job.get("audit_workbook")
-        if not audit or not Path(audit).is_file() or not job.get("output_workbook"):
-            totals["Jobs without a saved workbook and audit"] += 1
+        output_workbook = job.get("output_workbook")
+        if not audit or not Path(audit).is_file() or not output_workbook or not Path(output_workbook).is_file():
+            totals["Jobs without a saved workbook or audit"] += 1
             continue
-        source_paths.add(Path(job["source_workbook"]))
-        totals["Migrated workbooks reviewed"] += 1
         workbook = load_workbook(audit, read_only=True, data_only=True)
         try:
+            fields = workbook["Field Comparison"] if "Field Comparison" in workbook else None
+            required = {"old_value", "persisted_value", "target_col", "target_row", "treatment"}
+            if fields is None or not required.issubset(next(fields.values, ())):
+                totals["Jobs with incomplete audit"] += 1
+                continue
+            source_paths.add(Path(job["source_workbook"]))
+            totals["Migrated workbooks reviewed"] += 1
             issues = defaultdict(list)
             for tab in ("Review Items", "Validation Failures"):
                 if tab not in workbook:
@@ -148,7 +154,7 @@ def build(register, output):
                     col, code = row.get("target_col"), row.get("issue_code")
                     if code in REVIEW_CODES or (code == "TEMPLATE_CONSISTENCY_FAILURE" and col in RCA_COLUMNS):
                         issues[(row.get("target_row"), col)].append(row)
-            for item in records(workbook["Field Comparison"]):
+            for item in records(fields):
                 col = item.get("target_col")
                 raw, current = item["old_value"], item["persisted_value"]
                 if not isinstance(col, int):
@@ -220,7 +226,7 @@ def build(register, output):
     summary.append(("Original source workbooks reviewed", len(source_paths)))
     summary.append(("Period cells migrated", sum(count for key, count in period_counts.items() if key[1] != "(blank)")))
     for label in ("Migrated workbooks reviewed", "Blank migrated Period cells", "Skipped jobs",
-                  "Jobs without a saved workbook and audit"):
+                  "Jobs without a saved workbook or audit", "Jobs with incomplete audit"):
         summary.append((label, totals[label]))
     summary.column_dimensions["A"].width = 45
     summary.column_dimensions["B"].width = 97
