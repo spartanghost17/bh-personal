@@ -17,6 +17,7 @@ import mimetypes
 import os
 import re
 import shutil
+import tempfile
 import threading
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -1008,10 +1009,10 @@ class MigrationRepository:
 
     def build_emma_review_tree(self, destination: Path) -> Path:
         destination = destination.resolve()
-        staging = destination.with_name(f".{destination.name}.building")
-        if staging.exists():
-            shutil.rmtree(staging)
-        staging.mkdir(parents=True)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        # A short staging name keeps the same path budget as emma-review on Windows.
+        staging = Path(tempfile.mkdtemp(prefix=".e-", dir=destination.parent))
+        longest_root = max((staging, destination), key=lambda path: len(str(path)))
         jobs = [dict(job) for job in self.jobs()]
         all_findings: list[dict[str, Any]] = []
         source_groups: dict[tuple[str, str, str, str], set[str]] = {}
@@ -1035,7 +1036,7 @@ class MigrationRepository:
             # the contract folder and the longest of its three filenames.
             original_length = len(source_path.name) + 10 if source_path else 0
             tail_length = len(contract) + 5 + max(original_length, len(output_name), len(finding_name))
-            parent = staging / type_name / outcome / year
+            parent = longest_root / type_name / outcome / year
             limit = 250 - len(str(parent)) - 2 - tail_length
             key = (*group, source_value)
             source_limits[key] = min(source_limits.get(key, 110), limit)

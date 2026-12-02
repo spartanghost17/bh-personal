@@ -866,6 +866,19 @@ class MigrationRegressionTests(unittest.TestCase):
         self.assertEqual(review['required_inputs']['CL POD (I)'], 0)
         self.assertIn('exact approved', review['reason'])
 
+    def test_rca_validation_retains_source_category_where_template_has_no_category(self):
+        records, plan, matrix, events = self.validation_fixture()
+        for col, value in ((83, 'Method'), (84, 'UNK')):
+            plan['writes'][(6, col)]['value'] = value
+            matrix[6][col-1] = value
+        result = self.ns['validate_output'](matrix, records, plan, events, self.authorities)
+        self.assertFalse(any(item['issue_code'] == 'RCA_PAIR_MISMATCH' and item['target_row'] == 6
+                             for item in result['failures']))
+        matrix[6][82] = 'Unknown'
+        result = self.ns['validate_output'](matrix, records, plan, events, self.authorities)
+        self.assertTrue(any(item['issue_code'] == 'RCA_PAIR_MISMATCH' and item['target_row'] == 6
+                            for item in result['failures']))
+
     def validation_fixture(self):
         records = self.stage['contracts']['452055_26B'][:2]
         plan = self.ns['plan_contract'](records, self.authorities)

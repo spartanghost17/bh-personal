@@ -1,8 +1,7 @@
-"""Compare current migration rules with saved outputs and inventory unresolved source values.
+"""Build Emma's mapping review from a completed Excel migration register.
 
 Run from the project root:
-    .venv/Scripts/python.exe scripts/review_unmapped_values.py --register <saved register>
-This is a planning audit. It reads the original files and runs the notebook planners without Excel.
+    .venv/Scripts/python.exe scripts/review_unmapped_values.py --register <register>
 """
 
 from __future__ import annotations
@@ -11,62 +10,49 @@ import argparse
 from collections import Counter, defaultdict
 from datetime import datetime
 import json
-import os
 from pathlib import Path
 import warnings
 
 from openpyxl import Workbook, load_workbook
+from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
-from analyze_migration_gaps import style
+from analyze_migration_gaps import records, style
 
 
 ROOT = Path(__file__).resolve().parents[1]
 NOTEBOOK = ROOT / "src/notebook/digdb_discovery_cleansing_and_migration_sizing_v5_85-full-migration.ipynb"
 REVIEW_CODES = {
     "TARGET_DROPDOWN_REVIEW_REQUIRED", "RCA_MAPPING_REVIEW_REQUIRED", "RCA_AUTHORITY_CONFLICT",
-    "RCA_ERROR_REVIEW_REQUIRED", "RCA_DECOMPOSITION_REVIEW_REQUIRED", "FEATURE_DECOMPOSITION_REVIEW_REQUIRED",
+    "RCA_ERROR_REVIEW_REQUIRED", "RCA_DECOMPOSED_FROM_SOURCE", "RCA_DECOMPOSITION_REVIEW_REQUIRED",
+    "FEATURE_DECOMPOSITION_REVIEW_REQUIRED",
     "FEATURE_MAPPING_SOURCE_CONFLICT", "RCA_CATEGORY_CORRECTED_FROM_ERROR",
     "EXISTING_VALUE_WITHOUT_DROPDOWN_MATCH", "DATE_FORMAT_REVIEW_REQUIRED",
     "PERIOD_CONFLICT_OR_INVALID_QUARTER", "PERIOD_MONTH_REVIEW_REQUIRED", "PERIOD_FORMAT_REVIEW_REQUIRED",
-    "SOURCE_UNIT_REVIEW_REQUIRED", "SOURCE_MEASUREMENT_PLACEHOLDER", "NON_NUMERIC_SOURCE_MEASUREMENT",
-    "ORIENTATION_REVIEW_REQUIRED", "WELD_ASSOCIATION_REVIEW",
+    "PERIOD_ANNOTATION_IGNORED", "PERIOD_YEAR_ONLY_ASSUMED_JANUARY",
+    "SOURCE_UNIT_REVIEW_REQUIRED", "SOURCE_UNIT_ASSUMPTION_REVIEW_REQUIRED",
+    "SOURCE_MEASUREMENT_PLACEHOLDER", "NON_NUMERIC_SOURCE_MEASUREMENT", "NON_NUMERIC_MEASUREMENT",
+    "ORIENTATION_REVIEW_REQUIRED", "WELD_ASSOCIATION_REVIEW", "MISSING_CONTRACT_ID",
 }
 RCA_COLUMNS = {83, 84, 85}
-BUTTON_DEPTH_COLUMNS = {30, 31}
-
-
-def records(sheet):
-    rows = sheet.values
-    header = next(rows, ())
-    return (dict(zip(header, row)) for row in rows)
+EXCLUDED_TREATMENTS = {"OPTIONAL_DATE_SOURCE_NOTE", "APPROVED_LEAVE_BLANK", "APPROVED_OMIT_UNMAPPABLE", "NO_ASSOCIATION_CONCEPT"}
 
 
 def blank(value):
     return value is None or isinstance(value, str) and not value.strip()
 
 
-def same(left, right):
-    if blank(left) and blank(right):
-        return True
-    if isinstance(left, float) and isinstance(right, (float, int)):
-        return abs(left - right) <= max(1e-10, abs(left) * 1e-11)
-    return left == right
-
-
-def safe_value(value):
-    if isinstance(value, str) and value.startswith("="):
-        return "'" + value
-    return value
+def display_value(value):
+    if blank(value):
+        return "(blank)"
+    if isinstance(value, datetime) and value.time() == datetime.min.time():
+        return value.date().isoformat()
+    return str(value)
 
 
 def append(sheet, values):
-    sheet.append([safe_value(value) for value in values])
-
-
-def source_link(cell, path, output):
-    cell.style = "Hyperlink"
-    cell.hyperlink = os.path.relpath(path, output.parent)
+    sheet.append(["'" + value if isinstance(value, str) and value.startswith("=") else value
+                  for value in values])
 
 
 def notebook_namespace():
@@ -78,156 +64,143 @@ def notebook_namespace():
     return ns
 
 
+def read_register(register):
+    book = load_workbook(register, read_only=True, data_only=True)
+    try:
+        jobs = list(records(book["Contract Register"]))
+    finally:
+        book.close()
+    if not jobs or any(job.get("status") in {"RUNNING", "PLANNED", "QUEUED"} for job in jobs):
+        raise ValueError("Use a completed Excel migration register")
+    return jobs
+
+
 def build(register, output):
     ns = notebook_namespace()
     authorities = ns["load_authorities"]()
-    job_groups = defaultdict(list)
-    with warnings.catch_warnings():
-        warnings.filterwarnings("ignore", message="Data Validation extension is not supported")
-        original_register = load_workbook(register, read_only=True, data_only=True)
-        try:
-            for job in records(original_register["Contract Register"]):
-                if job.get("source_workbook"):
-                    job_groups[Path(job["source_workbook"])].append(job)
-        finally:
-            original_register.close()
+    jobs = read_register(register)
+    calculated = ns["CALCULATED_COLUMNS"] | set(ns["PERFORMANCE_OUTPUT_COLS"].values())
 
     book = Workbook()
     summary = book.active
     summary.title = "Start here"
-    mapped = book.create_sheet("Recovered values")
-    unmapped = book.create_sheet("Review decisions")
-    period = book.create_sheet("Period variants")
-    rca_blanks = book.create_sheet("Blank RCA counts")
+    decisions = book.create_sheet("Review decisions")
+    evidence = book.create_sheet("Cell evidence")
+    periods = book.create_sheet("Period variants")
+    rca = book.create_sheet("Blank RCA counts")
     extras = book.create_sheet("Headings with no target")
     choices = book.create_sheet("Template choices")
-    evidence = book.create_sheet("Cell evidence")
-    mapped.append(("Field", "Target", "Original value", "Previous saved value", "New planned value", "Cells", "Example"))
-    unmapped.append(("Field", "Target", "Finding", "Source value", "Detail", "Cells", "Example"))
-    period.append(("Original Period", "Planned Period", "Rule", "Cells", "Previous target blank", "Example"))
-    rca_blanks.append(("Target", "Field", "Blank source and target", "Saved Check required it", "Reading"))
-    extras.append(("Source header", "Cells with data", "Example", "Reason"))
-    choices.append(("Target", "Selectable value", "Category assigned by the error lookup"))
-    evidence.append(("Finding", "Source workbook", "Source sheet", "Source cell", "Source value",
-                     "Contract", "Target cell", "Target field", "Saved value", "Planned value", "Explanation"))
-    recovery_counts, issue_counts, period_counts, period_blank_counts, extra_counts = (Counter() for _ in range(5))
-    sample = {}
-    issue_details = {}
-    blank_rca = Counter()
-    required_blank_rca = Counter()
-    totals = Counter()
-    evidence_row = 1
+    decisions.append(("Field", "Column", "Finding", "Source value", "Migrated value", "Cells",
+                      "Review detail", "Example"))
+    evidence.append(("Finding", "Original workbook", "Source sheet", "Source cell", "Source value",
+                     "PPS contract", "Migrated workbook", "Migrated cell", "Target field",
+                     "Migrated value", "Why it needs review"))
+    periods.append(("Source Period", "Migrated Period", "Rule applied", "Cells", "Example"))
+    rca.append(("Column", "Field", "Blank in the migrated workbook", "Blank and required by Excel Check"))
+    extras.append(("Source heading", "Populated cells", "Example", "Review detail"))
+    choices.append(("Template field", "Selectable value", "Category used for this error"))
 
-    def note(sheet_status, path, item, old, reason, header):
-        nonlocal evidence_row
-        source_col = item.get("source_column")
-        target = get_column_letter(item["target_col"])
-        source_cell = f"{get_column_letter(source_col)}{item['source_excel_row']}" if source_col else ""
-        append(evidence, (sheet_status, path.name, item["source_sheet"], source_cell, item.get("old_value"),
-                          item["contract_id"], f"{target}{item['target_row']}", header,
-                          old, item.get("expected_value"), reason))
-        evidence_row += 1
-        source_link(evidence.cell(evidence_row, 2), path, output)
-        return f"{path.name} | {item['source_sheet']}!{source_cell}"
+    issue_counts, period_counts, extra_counts = Counter(), Counter(), Counter()
+    rca_blanks, rca_required, totals = Counter(), Counter(), Counter()
+    examples, details = {}, {}
+    source_paths = set()
 
-    for index, (path, jobs) in enumerate(job_groups.items(), 1):
-        saved = {}
-        required = set()
-        for job in jobs:
-            if not job.get("audit_workbook"):
-                continue
-            audit = load_workbook(job["audit_workbook"], read_only=True, data_only=True)
-            try:
-                for item in records(audit["Field Comparison"]):
-                    if item.get("target_col") is not None:
-                        key = (item["source_sheet"], item["source_excel_row"], item["target_col"])
-                        if key in saved:
-                            raise ValueError(f"{path.name}: duplicate saved source/target identity {key}")
-                        saved[key] = item["persisted_value"]
-                if "Review Items" in audit:
-                    for issue in records(audit["Review Items"]):
-                        if issue.get("issue_code") == "TEMPLATE_CONSISTENCY_FAILURE" and issue.get("target_col") in RCA_COLUMNS:
-                            required.add((issue["source_sheet"], issue["source_row"], issue["target_col"]))
-            finally:
-                audit.close()
-        if not saved:
+    def add_issue(job, item, issue, finding):
+        col = item["target_col"]
+        target = get_column_letter(col)
+        header = " ".join(item["target_header"].split())
+        source_sheet = issue.get("source_sheet") or item["source_sheet"]
+        source_col = issue.get("source_column") or item.get("source_column")
+        source_row = issue.get("source_row") or item.get("source_excel_row")
+        source_cell = f"{get_column_letter(source_col)}{source_row}" if source_col and source_row else ""
+        raw = issue.get("source_value")
+        if raw is None and (source_sheet, source_row, source_col) == (
+                item["source_sheet"], item.get("source_excel_row"), item.get("source_column")):
+            raw = item["old_value"]
+        current = item["persisted_value"]
+        original = Path(job["source_workbook"]).name
+        migrated = Path(job["output_workbook"]).name
+        reason = issue.get("reason") or item.get("reason") or finding.replace("_", " ").capitalize()
+        group = (header, target, finding, display_value(raw), display_value(current))
+        issue_counts[group] += 1
+        examples.setdefault(group, f"{original} | {source_sheet}!{source_cell or source_row}")
+        details.setdefault(group, reason)
+        append(evidence, (finding, original, source_sheet, source_cell, raw, job["contract_id"], migrated,
+                          f"{target}{item['target_row']}", header, current, reason))
+
+    for index, job in enumerate(jobs, 1):
+        if job.get("status", "").startswith("SKIPPED"):
+            totals["Skipped jobs"] += 1
             continue
-        stage = ns["extract_source"](path, authorities)
-        groups = [(rows, ns["plan_contract"], False) for rows in stage["contracts"].values()]
-        groups.extend((group["records"], ns["plan_target_schema"], True) for group in stage["target_sheets"])
-        seen = set()
-        for rows, planner, target_schema in groups:
-            plan = planner(rows, authorities)
+        audit = job.get("audit_workbook")
+        if not audit or not Path(audit).is_file() or not job.get("output_workbook"):
+            totals["Jobs without a saved workbook and audit"] += 1
+            continue
+        source_paths.add(Path(job["source_workbook"]))
+        totals["Migrated workbooks reviewed"] += 1
+        workbook = load_workbook(audit, read_only=True, data_only=True)
+        try:
             issues = defaultdict(list)
-            for issue in plan["reviews"]:
-                if issue["issue_code"] in REVIEW_CODES:
-                    issues[(issue["target_row"], issue["target_col"])].append(issue)
-            for item in plan["audit"]:
-                col = item["target_col"]
-                key = (item["source_sheet"], item["source_excel_row"], col)
-                seen.add(key)
-                if key not in saved or (item["target_row"], col) not in plan["writes"]:
+            for tab in ("Review Items", "Validation Failures"):
+                if tab not in workbook:
                     continue
-                totals["input cells compared"] += 1
-                header = " ".join(item["target_header"].split())
-                target = get_column_letter(col)
-                old, proposed, raw = saved[key], item.get("expected_value"), item.get("old_value")
+                for row in records(workbook[tab]):
+                    col, code = row.get("target_col"), row.get("issue_code")
+                    if code in REVIEW_CODES or (code == "TEMPLATE_CONSISTENCY_FAILURE" and col in RCA_COLUMNS):
+                        issues[(row.get("target_row"), col)].append(row)
+            for item in records(workbook["Field Comparison"]):
+                col = item.get("target_col")
+                raw, current = item["old_value"], item["persisted_value"]
+                if not isinstance(col, int):
+                    continue
                 if col == 2:
-                    group = (str(raw) if not blank(raw) else "(blank source)", proposed, item["treatment"])
+                    group = (display_value(raw), display_value(current), item["treatment"])
                     period_counts[group] += 1
-                    period_blank_counts[group] += int(blank(old))
-                    sample.setdefault(group, f"{path.name} | {item['source_sheet']} row {item['source_excel_row']}")
-                if col not in BUTTON_DEPTH_COLUMNS and not blank(proposed) and not same(old, proposed):
-                    group = (header, target, str(raw), old, proposed)
-                    recovery_counts[group] += 1
-                    example = note("Restored blank" if blank(old) else "Corrected existing value",
-                                   path, item, old, item["reason"], header)
-                    sample.setdefault(group, example)
-                    totals["restored blanks" if blank(old) else "corrected input cells"] += 1
-                elif col not in BUTTON_DEPTH_COLUMNS and blank(proposed) and not blank(old):
-                    note("Value now left blank", path, item, old, item["reason"], header)
-                    totals["values now left blank"] += 1
+                    examples.setdefault(group, f"{Path(job['source_workbook']).name} | "
+                                               f"{item['source_sheet']} row {item['source_excel_row']}")
+                    if blank(current):
+                        totals["Blank migrated Period cells"] += 1
                 cell_issues = issues.get((item["target_row"], col), ())
-                if blank(proposed) and not blank(raw) and not cell_issues and col not in BUTTON_DEPTH_COLUMNS:
-                    cell_issues = ({"source_column": item.get("source_column"), "source_value": raw,
-                                    "issue_code": item["treatment"], "reason": item["reason"]},)
+                if col in RCA_COLUMNS and blank(current):
+                    rca_blanks[col] += 1
+                    if any(row["issue_code"] == "TEMPLATE_CONSISTENCY_FAILURE" for row in cell_issues):
+                        rca_required[col] += 1
+                if not cell_issues and col not in calculated and blank(current) and not blank(raw):
+                    treatment = item["treatment"]
+                    if treatment not in EXCLUDED_TREATMENTS and item.get("category") != "intentionally blank":
+                        reason = ("The source does not contain an unambiguous number"
+                                  if treatment == "NUMERIC_EXTRACTION_FAILED" else item.get("reason"))
+                        add_issue(job, item, {"reason": reason}, treatment)
                 for issue in cell_issues:
-                    issue_item = {**item, "source_column": issue.get("source_column"),
-                                  "old_value": issue.get("source_value")}
-                    raw_text = str(issue.get("source_value")) if not blank(issue.get("source_value")) else "(blank source)"
-                    group = (header, target, issue["issue_code"], raw_text)
-                    issue_counts[group] += 1
-                    example = note("Review decision", path, issue_item, old, issue["reason"], header)
-                    sample.setdefault(group, example)
-                    issue_details.setdefault(group, issue["reason"])
-                if col in RCA_COLUMNS and blank(proposed) and blank(raw):
-                    blank_rca[(target, header)] += 1
-                    required_blank_rca[(target, header)] += int(key in required)
-            if target_schema:
-                for record in rows:
-                    bindings = set(record.bindings.values())
-                    for col, (header, value) in enumerate(zip(record.headers, record.values), 1):
-                        if col in bindings or blank(header) or blank(value):
-                            continue
+                    finding = ("RCA_REQUIRED_BY_CHECK" if issue["issue_code"] == "TEMPLATE_CONSISTENCY_FAILURE"
+                               else issue["issue_code"])
+                    add_issue(job, item, issue, finding)
+        finally:
+            workbook.close()
+        if index % 50 == 0:
+            print(f"Reviewed {index}/{len(jobs)} jobs", flush=True)
+
+    for path in sorted(source_paths):
+        stage = ns["extract_source"](path, authorities)
+        for group in stage["target_sheets"]:
+            for record in group["records"]:
+                bound = set(record.bindings.values())
+                for col, (header, value) in enumerate(zip(record.headers, record.values), 1):
+                    if col not in bound and not blank(header) and not blank(value):
                         name = " ".join(str(header).split())
                         extra_counts[name] += 1
-                        sample.setdefault(name, f"{path.name} | {record.source_sheet}!{get_column_letter(col)}{record.source_excel_row}")
-        totals["saved cells without matching source rows"] += len(saved.keys() - seen)
-        totals["source workbooks compared"] += 1
-        if index % 10 == 0:
-            print(f"Compared {index}/{len(job_groups)} source workbooks", flush=True)
+                        examples.setdefault(name, f"{path.name} | {record.source_sheet}!"
+                                                  f"{get_column_letter(col)}{record.source_excel_row}")
 
-    for group, count in recovery_counts.most_common():
-        append(mapped, (*group, count, sample[group]))
     for group, count in issue_counts.most_common():
-        append(unmapped, (*group, issue_details[group], count, sample[group]))
+        append(decisions, (*group, count, details[group], examples[group]))
     for group, count in period_counts.most_common():
-        append(period, (*group, count, period_blank_counts[group], sample[group]))
-    for (target, name), count in sorted(blank_rca.items()):
-        append(rca_blanks, (target, name, count, required_blank_rca[(target, name)],
-                           "Secondary is optional" if target == "CG" else "Required only where the applicable Check rule asks for it"))
+        append(periods, (*group, count, examples[group]))
+    for col in sorted(RCA_COLUMNS):
+        append(rca, (get_column_letter(col), " ".join(authorities["headers"][col-1].split()),
+                     rca_blanks[col], rca_required[col]))
     for name, count in extra_counts.most_common():
-        append(extras, (name, count, sample[name], "No matching column in the current template"))
+        append(extras, (name, count, examples[name], "The current template has no matching column"))
     for error, category in sorted(authorities["rca"].values()):
         append(choices, ("CF / CG RCA Error", error, category))
     for value in sorted(authorities["feature_values"].values()):
@@ -238,23 +211,31 @@ def build(register, output):
         for value in sorted(options.values()):
             append(choices, (get_column_letter(col) + " Morphology", value, None))
 
-    summary.append(("Migration mapping review", "Source-to-output audit and rule preview"))
+    summary.append(("Migration mapping review", "Current Excel results for Emma"))
     summary.append(("Generated", datetime.now().strftime("%Y-%m-%d %H:%M")))
-    summary.append(("Saved register", str(register)))
-    summary.append(("Read this first", "Planned values use the current notebook rules. Excel results remain those of the saved register."))
-    summary.append(("Review order", "1. Recovered values  2. Review decisions  3. Blank RCA counts  4. Cell evidence"))
-    summary.append(("Vocabulary sources", "New Correlation File Example, distributed template, unique cleansing values, feature type mapping, legacy defect/error reference"))
-    for metric, count in totals.items():
-        summary.append((metric, count))
-    summary.column_dimensions["A"].width = 49
-    summary.column_dimensions["B"].width = 112
-    workbook_sheets = {
-        mapped: (32, 12, 44, 38, 38, 12, 100), unmapped: (32, 12, 46, 40, 72, 10, 84),
-        period: (48, 23, 34, 14, 18, 90), rca_blanks: (13, 36, 24, 24, 74),
-        extras: (40, 20, 100, 55), choices: (44, 50, 48),
-        evidence: (26, 54, 35, 16, 40, 38, 16, 32, 36, 36, 75),
-    }
-    for sheet, widths in workbook_sheets.items():
+    summary.append(("Review decisions", "Filter by field and source value to confirm mappings or flag values the template cannot represent."))
+    summary.append(("Cell evidence", "Use the original workbook, sheet and cell to verify a finding. The migrated cell is on Excavation Correlation."))
+    summary.append(("Blank RCA counts", "Excel Check requires main RCA fields in specific cases. Secondary RCA is optional."))
+    summary.append(("Headings with no target", "Confirm whether these populated source fields need a destination."))
+    summary.append(("Original source workbooks reviewed", len(source_paths)))
+    summary.append(("Period cells migrated", sum(count for key, count in period_counts.items() if key[1] != "(blank)")))
+    for label in ("Migrated workbooks reviewed", "Blank migrated Period cells", "Skipped jobs",
+                  "Jobs without a saved workbook and audit"):
+        summary.append((label, totals[label]))
+    summary.column_dimensions["A"].width = 45
+    summary.column_dimensions["B"].width = 97
+    for cell in summary[1]:
+        cell.fill = PatternFill("solid", fgColor="203752")
+        cell.font = Font(bold=True, color="FFFFFF")
+    for row in summary.iter_rows(min_row=2):
+        row[1].alignment = Alignment(wrap_text=True, vertical="top")
+    summary.freeze_panes = "A2"
+    for sheet, widths in {
+        decisions: (32, 12, 44, 45, 34, 10, 74, 84),
+        evidence: (42, 54, 35, 15, 37, 20, 33, 17, 33, 34, 72),
+        periods: (47, 23, 36, 12, 84), rca: (14, 36, 30, 36),
+        extras: (38, 20, 90, 49), choices: (45, 50, 42),
+    }.items():
         style(sheet, widths)
     output.parent.mkdir(parents=True, exist_ok=True)
     book.save(output)
@@ -263,7 +244,7 @@ def build(register, output):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--register", type=Path, required=True, help="Saved migration master register")
+    parser.add_argument("--register", type=Path, required=True, help="Completed Excel migration register")
     parser.add_argument("--output", type=Path, help="Defaults to migration_mapping_review.xlsx alongside the register")
     args = parser.parse_args()
     register = args.register.resolve()
