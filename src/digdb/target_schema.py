@@ -65,17 +65,21 @@ def build_target_column_map(headers: tuple | list, specs: list[dict]) -> dict[in
         if header not in (None, ""):
             occurrences.setdefault(_key(header), []).append(column)
     historical_aliases = {
-        "nominal wall thickness i": "nominal wall thickness",
-        "int ext i": "int ext",
-        "pod i": "pod",
-        "poi i": "poi",
-        "pos i": "pos",
+        "period month and yr": ("period yr and month", "period month year mm yy", "period month and year",
+                                "period year and month", "period yr and qtr",
+                                "period year and quarter", "period"),
+        "nominal wall thickness i": ("nominal wall thickness",),
+        "int ext i": ("int ext",),
+        "pod i": ("pod",),
+        "poi i": ("poi",),
+        "pos i": ("pos",),
     }
     used: dict[str, int] = {}
     result: dict[int, int] = {}
     for spec in sorted(specs, key=lambda item: item["target_col"]):
         key = _key(spec["target_name"])
-        occurrence_key = key if occurrences.get(key) else historical_aliases.get(key, key)
+        candidates_keys = (key, *historical_aliases.get(key, ()))
+        occurrence_key = next((alias for alias in candidates_keys if alias in occurrences), key)
         position = used.get(occurrence_key, 0)
         candidates = occurrences.get(occurrence_key, [])
         if position < len(candidates):

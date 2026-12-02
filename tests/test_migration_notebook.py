@@ -614,10 +614,43 @@ class MigrationRegressionTests(unittest.TestCase):
         self.assertEqual(self.ns['transform_value']('period',2023,'Period',{}, {})[:2],
                          (datetime(2023,1,1),'YEAR_ONLY_PERIOD_JANUARY'))
 
+    def test_historical_period_column_is_bound_before_fallback(self):
+        source = ROOT / 'data/2024/Non LaserScan/Kinder Morgan/KMI 2024 Annual Performance_corr_mfl.xlsm'
+        groups = self.ns['extract_source'](source, self.authorities)['target_sheets']
+        record = next(record for group in groups for record in group['records'] if record.source_excel_row == 533)
+        self.assertEqual(record.bindings[2], 1)
+        plan = self.ns['plan_target_schema']([record], self.authorities)
+        self.assertEqual(plan['writes'][(6, 2)]['value'], datetime(2024, 1, 1))
+        self.assertEqual(plan['writes'][(6, 8)]['value'], 'MFL4')
+        self.assertFalse(any(item['issue_code'] == 'PERIOD_INFERRED_FROM_ILI_RECEIVE_DATE' for item in plan['reviews']))
+        record = next(record for group in groups for record in group['records'] if record.source_excel_row == 430)
+        plan = self.ns['plan_target_schema']([record], self.authorities)
+        self.assertEqual(plan['writes'][(6, 2)]['value'], datetime(2024, 4, 1))
+        self.assertTrue(any(item['issue_code'] == 'PERIOD_ANNOTATION_IGNORED' for item in plan['reviews']))
+
+    def test_combined_rca_uses_primary_category_and_secondary_code(self):
+        record = self.stage['contracts']['452055_26B'][0]
+        values = list(record.values)
+        values[record.bindings[84]-1] = 'MECH - LOC'
+        plan = self.ns['plan_contract']([replace(record, values=tuple(values))], self.authorities)
+        self.assertEqual([plan['writes'][(6, col)]['value'] for col in (83, 84, 85)],
+                         ['Enviroment', 'MECH', 'LOC'])
+        secondary = next(item for item in plan['audit'] if item['target_col'] == 85)
+        self.assertEqual((secondary['source_column'], secondary['old_value']),
+                         (record.bindings[84], 'MECH - LOC'))
+        values[record.bindings[84]-1] = 'FN - B. SPEC - LOC'
+        plan = self.ns['plan_contract']([replace(record, values=tuple(values))], self.authorities)
+        self.assertEqual([plan['writes'][(6, col)]['value'] for col in (84, 85)], ['FN - B. SPEC', 'LOC'])
+        values[record.bindings[84]-1] = 'FP - ILI>=10 (ML falsely reported in dent)'
+        plan = self.ns['plan_contract']([replace(record, values=tuple(values))], self.authorities)
+        self.assertIsNone(plan['writes'][(6, 84)]['value'])
+        self.assertTrue(any(item['issue_code'] == 'RCA_MAPPING_REVIEW_REQUIRED' for item in plan['reviews']))
+
     def test_approved_quarters_map_to_start_months(self):
         for quarter,month in [(1,1),(2,4),(3,7),(4,10)]:
             for value in (f'2023 Q{quarter}',f'Q{quarter} 2023',f'2023-Q{quarter}',
-                          f'2023 Quarter {quarter}',f'q{quarter} 2023'):
+                          f'2023 Quarter {quarter}',f'q{quarter} 2023',
+                          f'Qtr.{quarter}_2023',f'2023_Quater_{quarter}'):
                 self.assertEqual(self.ns['parse_period'](value),datetime(2023,month,1))
         base=self.stage['contracts']['452055_26B'][:1]
         plan=self.ns['plan_contract'](base,self.authorities)
@@ -690,6 +723,8 @@ class MigrationRegressionTests(unittest.TestCase):
         for value in ('2023 Q1 / 2024 Q2','2023 Q5','not a date','01/02/2023',None):
             with self.assertRaises(self.ns['MigrationFailure']):self.ns['parse_period'](value)
         self.assertEqual(self.ns['parse_period']('10-2023'),datetime(2023,10,1))
+        self.assertEqual(self.ns['parse_period']('2025 March'),datetime(2025,3,1))
+        self.assertEqual(self.ns['parse_period']('2025-Apr'),datetime(2025,4,1))
         self.assertEqual(self.ns['parse_period']('2023-10-18'),datetime(2023,10,18))
         self.assertEqual(self.ns['parse_period'](datetime(2023,10,18)),datetime(2023,10,18))
 
