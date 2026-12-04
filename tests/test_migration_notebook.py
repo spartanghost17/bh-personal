@@ -32,7 +32,7 @@ class MigrationRegressionTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             for i, cell in enumerate(cls.notebook['cells']):
                 source = ''.join(cell['source'])
-                if cell['cell_type'] == 'code' and not source.startswith('migration_results ='):
+                if cell['cell_type'] == 'code' and cell.get('id') != 'migration-16':
                     exec(compile(source, f'notebook_cell_{i}', 'exec'), cls.ns)
         cls.authorities = cls.ns['load_authorities']()
         cls.stage = cls.ns['extract_source'](cls.ns['PILOT_SOURCE'], cls.authorities)
@@ -48,6 +48,19 @@ class MigrationRegressionTests(unittest.TestCase):
             else:
                 self.assertNotIn('\\n', source)
         self.assertEqual(len(names), len(set(names)))
+
+    def test_technical_failure_log_keeps_error_and_traceback(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(self.ns, {'OUTPUT_ROOT': Path(tmp)}):
+            result = {'status': 'FAILED_TECHNICAL', 'failure_code': 'PERMISSIONERROR',
+                      'source_workbook': 'source.xlsm', 'contract_id': '452946_12C',
+                      'error': "Permission denied: 'output.xlsm'"}
+            self.ns['append_technical_failure'](result, 'PermissionError: output.xlsm')
+            log = (Path(tmp) / 'migration_errors.txt').read_text(encoding='utf-8')
+            self.assertIn('452946_12C', log)
+            self.assertIn('source.xlsm', log)
+            self.assertIn('PermissionError: output.xlsm', log)
+            self.ns['append_technical_failure']({'status': 'FAILED_VALIDATION', 'error': 'missing width'})
+            self.assertEqual((Path(tmp) / 'migration_errors.txt').read_text(encoding='utf-8'), log)
 
     def test_all_target_columns_have_explicit_treatment(self):
         specs = self.authorities['specs']
