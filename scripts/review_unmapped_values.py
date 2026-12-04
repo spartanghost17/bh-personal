@@ -59,7 +59,7 @@ def notebook_namespace():
     ns = {"__name__": "review_unmapped_values"}
     for index, cell in enumerate(json.loads(NOTEBOOK.read_text(encoding="utf-8"))["cells"]):
         code = "".join(cell["source"])
-        if cell["cell_type"] == "code" and not code.startswith("migration_results ="):
+        if cell["cell_type"] == "code" and cell.get("id") not in {"migration-16", "migration-version-display"}:
             exec(compile(code, f"{NOTEBOOK.name}#{index}", "exec", dont_inherit=True), ns)
     return ns
 

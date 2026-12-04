@@ -19,6 +19,8 @@ import re
 import shutil
 import tempfile
 import threading
+import time
+import uuid
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -987,7 +989,7 @@ class MigrationRepository:
         if not destination.exists():
             staging.replace(destination)
             return
-        backup = destination.with_name(f".{destination.name}.previous-{os.getpid()}")
+        backup = destination.with_name(f".{destination.name}.previous-{os.getpid()}-{uuid.uuid4().hex[:8]}")
         if backup.exists():
             raise FileExistsError(f"An earlier Emma package backup needs attention: {backup}")
         try:
@@ -1002,10 +1004,16 @@ class MigrationRepository:
         # The replacement is complete. Remove only the sibling backup made above.
         if backup.parent.resolve() != destination.parent.resolve():
             raise RuntimeError("Emma backup is outside its destination parent")
-        try:
-            shutil.rmtree(backup)
-        except PermissionError:
-            print(f"[Emma review] Previous package remains at {backup}; close its open files to remove it", flush=True)
+        for attempt in range(5):
+            try:
+                shutil.rmtree(backup)
+                break
+            except OSError as exc:
+                if attempt < 4:
+                    time.sleep(0.25 * (attempt + 1))
+                else:
+                    print(f"[Emma review] New package is ready at {destination}; "
+                          f"old backup remains at {backup}: {exc}", flush=True)
 
     def build_emma_review_tree(self, destination: Path) -> Path:
         destination = destination.resolve()

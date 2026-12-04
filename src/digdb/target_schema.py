@@ -18,6 +18,7 @@ import unicodedata
 from pathlib import Path
 from typing import Any, Callable
 
+from digdb.io_retry import read_json_with_retry, read_text_with_retry, replace_with_retry
 from digdb.tolerances import format_tolerance_bounds
 
 
@@ -92,14 +93,14 @@ def _atomic_json(path: Path, value: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(path.name + ".tmp")
     temporary.write_text(json.dumps(value, indent=2, default=str), encoding="utf-8")
-    temporary.replace(path)
+    replace_with_retry(temporary, path)
 
 
 def _read_events(path: Path) -> list[dict]:
     if not path.exists():
         return []
     result = []
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for line in read_text_with_retry(path).splitlines():
         try:
             result.append(json.loads(line))
         except json.JSONDecodeError:
@@ -182,7 +183,7 @@ def run_target_schema_calculation(
                 print(f"    [target calculation {int(elapsed)}s] {sheet}: {stage}", flush=True)
                 next_report += 30
             if matrix_path.exists() and not performance_path.exists():
-                payload = json.loads(matrix_path.read_text(encoding="utf-8"))
+                payload = read_json_with_retry(matrix_path)
                 dense = {6 + index: values for index, values in enumerate(payload["canonical_rows"])}
                 writes, performance_evidence, certainty = performance_callback(dense, len(dense))
                 translated = []
@@ -208,10 +209,10 @@ def run_target_schema_calculation(
         _stop_private_worker(process, events_path)
         raise
     if process.returncode != 0 or not result_path.exists():
-        detail = events_path.read_text(encoding="utf-8") if events_path.exists() else "no worker log"
+        detail = read_text_with_retry(events_path) if events_path.exists() else "no worker log"
         _stop_private_worker(process, events_path)
         raise RuntimeError(f"Target-schema Excel worker failed ({process.returncode}): {detail[-4000:]}")
-    result = json.loads(result_path.read_text(encoding="utf-8"))
+    result = read_json_with_retry(result_path)
     result["performance"] = performance_evidence
     result["certainty"] = certainty
     result["elapsed_seconds"] = time.perf_counter() - started
@@ -226,7 +227,7 @@ def _worker(job_path: Path) -> None:  # pragma: no cover - exercised with deskto
     import win32com.client
     import win32process
 
-    job = json.loads(job_path.read_text(encoding="utf-8"))
+    job = read_json_with_retry(job_path)
     events = Path(job["events"])
     started = time.perf_counter()
 
@@ -490,7 +491,7 @@ def _worker(job_path: Path) -> None:  # pragma: no cover - exercised with deskto
         performance_path = Path(job["performance"])
         while not performance_path.exists():
             time.sleep(0.05)
-        performance_writes = json.loads(performance_path.read_text(encoding="utf-8"))
+        performance_writes = read_json_with_retry(performance_path)
         for item in performance_writes:
             row, column = int(item["target_row"]), int(item["target_col"])
             row_cache[row][column - 1] = item["value"]
@@ -552,7 +553,7 @@ def _worker(job_path: Path) -> None:  # pragma: no cover - exercised with deskto
         book.Save()
         final_rows = [[get(row, column) for column in range(1, 96)] for row in rows]
         result = {
-            "events": [json.loads(line) for line in events.read_text(encoding="utf-8").splitlines() if line.strip()],
+            "events": [json.loads(line) for line in read_text_with_retry(events).splitlines() if line.strip()],
             "calculation_findings": calculation_findings,
             "carryforwards": carryforwards,
             "consistency_issues": consistency_issues,

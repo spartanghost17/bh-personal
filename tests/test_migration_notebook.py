@@ -5,8 +5,10 @@ Run: .venv/Scripts/python.exe -m unittest discover -s tests -v
 import ast
 import contextlib
 import copy
+import importlib
 import io
 import json
+import sys
 import tempfile
 import unittest
 from dataclasses import replace
@@ -61,6 +63,41 @@ class MigrationRegressionTests(unittest.TestCase):
             self.assertIn('PermissionError: output.xlsm', log)
             self.ns['append_technical_failure']({'status': 'FAILED_VALIDATION', 'error': 'missing width'})
             self.assertEqual((Path(tmp) / 'migration_errors.txt').read_text(encoding='utf-8'), log)
+
+    def test_mapping_review_loader_never_starts_batch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            notebook = Path(tmp) / 'small.ipynb'
+            notebook.write_text(json.dumps({'cells': [
+                {'cell_type': 'code', 'id': 'migration-01', 'source': ['marker = 7']},
+                {'cell_type': 'code', 'id': 'migration-16', 'source': ['raise AssertionError("batch started")']},
+                {'cell_type': 'code', 'id': 'migration-version-display', 'source': ['print("version")']},
+            ]}), encoding='utf-8')
+            with patch.object(sys, 'path', [str(ROOT / 'scripts'), *sys.path]):
+                review = importlib.import_module('review_unmapped_values')
+            with patch.object(review, 'NOTEBOOK', notebook):
+                self.assertEqual(review.notebook_namespace()['marker'], 7)
+
+    def test_transient_json_read_lock_is_retried(self):
+        from digdb.io_retry import read_json_with_retry
+        with patch.object(Path, 'read_text', side_effect=[PermissionError('temporary lock'), '{"ok": true}']) as read:
+            with patch('digdb.io_retry.time.sleep'):
+                self.assertEqual(read_json_with_retry(Path('handoff.json')), {'ok': True})
+        self.assertEqual(read.call_count, 2)
+
+    def test_emma_package_cleanup_error_does_not_hide_completed_package(self):
+        from visualisation.backend.server import MigrationRepository
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            staging, destination = root / 'staging', root / 'emma-review'
+            staging.mkdir()
+            destination.mkdir()
+            (staging / 'new.txt').write_text('new', encoding='utf-8')
+            (destination / 'old.txt').write_text('old', encoding='utf-8')
+            with patch('visualisation.backend.server.shutil.rmtree', side_effect=OSError(145, 'directory not empty')):
+                with patch('visualisation.backend.server.time.sleep'):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        MigrationRepository._deploy_emma_review_tree(staging, destination)
+            self.assertEqual((destination / 'new.txt').read_text(encoding='utf-8'), 'new')
 
     def test_all_target_columns_have_explicit_treatment(self):
         specs = self.authorities['specs']
