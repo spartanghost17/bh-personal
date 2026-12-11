@@ -21,7 +21,7 @@ import tempfile
 import threading
 import time
 import uuid
-from collections import Counter
+from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -29,18 +29,24 @@ from decimal import Decimal
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import parse_qs, unquote, urlparse
+from zipfile import BadZipFile
 
 from openpyxl import load_workbook
 from openpyxl import Workbook
+from openpyxl.cell import WriteOnlyCell
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
+
+if __package__:
+    from .audit_reader import open_audit
+else:
+    from audit_reader import open_audit
 
 
 VISUALISATION_ROOT = Path(__file__).resolve().parents[1]
 PROJECT_ROOT = VISUALISATION_ROOT.parent
-DEFAULT_OUTPUT_ROOT = PROJECT_ROOT / "discovery_output" / "optimized_migration"
 
 
 def _source_key(path: str | Path) -> str:
@@ -49,10 +55,18 @@ def _source_key(path: str | Path) -> str:
     return match.group(1) if match else text
 
 
+def _is_emat_folder(name: str) -> bool:
+    return re.sub(r"[\s_-]+", "", name.casefold()).startswith(("laserscan", "emat"))
+
+
 def latest_complete_register(project_root: Path, explicit_root: str | None = None) -> Path:
     """Use the newest full run; a partial refresh must not replace the review UI."""
     if explicit_root:
         return (Path(explicit_root).resolve() / "migration_master_register.xlsx")
+    output = project_root / "discovery_output"
+    canonical = output / "non-laserscan" / "migration_master_register.xlsx"
+    if canonical.is_file() and batch_finished(canonical):
+        return canonical
     data_root = project_root / "data"
     expected = {
         _source_key(path)
@@ -64,7 +78,9 @@ def latest_complete_register(project_root: Path, explicit_root: str | None = Non
                     for part in path.parts)
     }
     complete = []
-    for path in (project_root / "discovery_output").glob("*/migration_master_register.xlsx"):
+    for path in output.glob("*/migration_master_register.xlsx"):
+        if path == canonical or _is_emat_folder(path.parent.name):
+            continue
         try:
             workbook = load_workbook(path, read_only=True, data_only=True)
             try:
@@ -88,13 +104,44 @@ def latest_complete_register(project_root: Path, explicit_root: str | None = Non
     )
 
 
-REGISTER_PATH = latest_complete_register(PROJECT_ROOT, os.environ.get("DIGDB_OUTPUT_ROOT"))
+def batch_finished(register: Path) -> bool:
+    try:
+        log = register.with_name("migration_errors.txt").read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return False
+    return bool(re.search(r"^Run finished\b", log.rsplit("DIGDB run started", 1)[-1], flags=re.MULTILINE))
+
+
+def latest_emat_register(project_root: Path, explicit_root: str | None = None) -> Path:
+    if explicit_root:
+        return Path(explicit_root).resolve() / "migration_master_register.xlsx"
+    output = project_root / "discovery_output"
+    canonical = output / "laserscan" / "migration_master_register.xlsx"
+    if canonical.is_file() and batch_finished(canonical):
+        return canonical
+    completed = []
+    for register in output.glob("*/migration_master_register.xlsx"):
+        name = register.parent.name
+        if not _is_emat_folder(name) or not name.casefold().endswith("migration"):
+            continue
+        log = register.with_name("migration_errors.txt")
+        if log.is_file() and not batch_finished(register):
+            continue
+        completed.append(register)
+    return max(completed, key=lambda path: path.stat().st_mtime_ns, default=(
+        output / "laserscan_migration" / "migration_master_register.xlsx"
+    ))
+
+
+EXPLICIT_OUTPUT_ROOT = os.environ.get("DIGDB_OUTPUT_ROOT")
+REGISTER_PATH = latest_complete_register(PROJECT_ROOT, EXPLICIT_OUTPUT_ROOT)
 OUTPUT_ROOT = REGISTER_PATH.parent
 DIST_ROOT = VISUALISATION_ROOT / "dist"
 
 MAX_GRID_ROWS = 250
 MAX_GRID_COLUMNS = 120
 MAX_LINEAGE_ROWS = 30_000
+AUDIT_ROWS_PER_TAB = 1_048_575
 
 PERFORMANCE_TARGET_COLUMNS = {
     "pod_i": 90,
@@ -180,21 +227,91 @@ def parse_json_cell(value: Any) -> Any:
         return value
 
 
-def row_dicts(sheet: Any, limit: int | None = None) -> list[dict[str, Any]]:
-    rows = sheet.iter_rows(values_only=True)
-    headers = next(rows, ())
+def records_from_rows(rows, headers, include=None):
     names = [str(value) if value is not None else f"column_{index}" for index, value in enumerate(headers, 1)]
-    result: list[dict[str, Any]] = []
-    for row_index, row in enumerate(rows, 1):
-        if limit is not None and row_index > limit:
-            break
+    for row in rows:
+        raw = dict(zip(names, row))
+        if include is not None and not include(raw):
+            continue
         item = {
             name: parse_json_cell(json_value(value))
-            for name, value in zip(names, row)
+            for name, value in raw.items()
         }
         if any(value not in (None, "") for value in item.values()):
-            result.append(item)
-    return result
+            yield item
+
+
+def iter_records(
+    sheet: Any, limit: int | None = None, *, include: Callable[[dict[str, Any]], bool] | None = None
+):
+    if limit is not None and limit <= 0:
+        return
+    rows = sheet.iter_rows(max_row=limit + 1 if limit is not None else None, values_only=True)
+    try:
+        yield from records_from_rows(rows, next(rows, ()), include)
+    finally:
+        rows.close()
+
+
+def row_dicts(sheet: Any, limit: int | None = None, *, include=None) -> list[dict[str, Any]]:
+    return list(iter_records(sheet, limit, include=include))
+
+
+def audit_tabs(workbook, name):
+    for sheet in workbook:
+        if sheet.title == name or re.fullmatch(re.escape(name) + r" (?:[2-9]|[1-9]\d+)", sheet.title):
+            yield sheet
+
+
+def laser_audit_row(workbook, name, row, width, row_key):
+    sheets = list(audit_tabs(workbook, name))
+    if not sheets:
+        return []
+    # Generated LaserScan audits store one ordered group per destination row.
+    start = (row - 6) * width
+    remaining = width
+    result = []
+    while remaining:
+        part, index = divmod(start, AUDIT_ROWS_PER_TAB)
+        take = min(remaining, AUDIT_ROWS_PER_TAB - index)
+        if part >= len(sheets):
+            break
+        sheet = sheets[part]
+        headers = sheet.window(1, 1)
+        values = sheet.window(index + 2, index + take + 1)
+        if not headers or len(values) != take:
+            break
+        result.extend(records_from_rows(values, headers[0]))
+        start += take
+        remaining -= take
+    if len(result) == width and all(item.get(row_key) == row for item in result):
+        return result
+    # Some earlier workbook writers changed the layout. Read by the saved key.
+    return [item for sheet in sheets
+            for item in row_dicts(sheet, include=lambda item: item.get(row_key) == row)]
+
+
+def comparison_mapping(row):
+    return {
+        "sourceSheet": row.get("source_sheet"),
+        "sourceRow": row.get("source_excel_row"),
+        "sourceColumn": row.get("source_column"),
+        "sourceHeader": row.get("source_header"),
+        "sourceDocument": row.get("source_document"),
+        "sourcePdfPage": row.get("source_pdf_page"),
+        "targetRow": row.get("target_row"),
+        "targetColumn": row.get("target_col"),
+        "targetHeader": row.get("target_header"),
+        "category": row.get("category"),
+        "oldValue": row.get("old_value"),
+        "expectedValue": row.get("expected_value"),
+        "persistedValue": row.get("persisted_value"),
+        "status": row.get("persistence_status"),
+        "treatment": row.get("treatment"),
+        "sourceUnit": row.get("source_unit"),
+        "reason": row.get("reason"),
+        "sourceInputs": row.get("source_inputs"),
+    }
 
 
 def safe_path(value: Any) -> Path | None:
@@ -353,6 +470,122 @@ class RegisterCache:
     jobs: list[dict[str, Any]] | None = None
 
 
+class EmmaFindingsWriter:
+    """Write the package's styled reports with bounded memory."""
+
+    def __init__(self, jobs: list[dict[str, Any]]) -> None:
+        self.workbook = Workbook(write_only=True)
+        self.header_font = Font(bold=True, color="FFFFFF")
+        self.header_fill = PatternFill("solid", fgColor="1F4E78")
+        self.red = PatternFill("solid", fgColor="FFC7CE")
+        self.amber = PatternFill("solid", fgColor="FFEB9C")
+        self.blue = PatternFill("solid", fgColor="D9EAF7")
+        self.green = PatternFill("solid", fgColor="C6EFCE")
+        self.wrap = Alignment(wrap_text=True, vertical="top")
+        self.outcome_fills = {
+            "No findings": self.green, "Review items": self.amber, "Validation gaps": self.red,
+            "Conversion error": self.blue, "Skipped": self.blue,
+        }
+        self.attention = {"Finding type", "Finding code", "Reason"}
+        self.coordinates = {"Migrated cell", "Migrated row", "Migrated column alias", "Migrated column name"}
+        self.missing = {"Original cell(s)", "Original row", "Original column alias", "Original column name",
+                        "Missing input aliases", "Missing input names"}
+        self.wrapped = {"Original cell(s)", "Required inputs and values", "Reason"}
+        guide = self.workbook.create_sheet("How to review")
+        guide.column_dimensions["A"].width = 30
+        guide.column_dimensions["B"].width = 115
+        for label, description in (
+            ("DIGDB migration handoff", "Filter the File Summary by file type, year or outcome."),
+            ("Green", "Migrated workbook has no recorded findings."),
+            ("Amber", "Migrated workbook has review items or provisional decisions."),
+            ("Red", "Migrated workbook has unresolved validation requirements."),
+            ("Blue", "Source and migrated cell coordinates."),
+            ("Findings", "Filter by source file, finding code or migrated row."),
+            ("Date Fallbacks", "Period dates inferred from other source evidence or a documented default."),
+        ):
+            guide.append([label, description])
+        headers = ("Outcome", "Year", "Type", "Original file", "Contract", "Migration status", "Source rows",
+                   "Migrated rows", "Review items", "Primary failure", "Source note")
+        summary = self._sheet("File Summary", headers)
+        for job in jobs:
+            outcome = outcome_category(job.get("status"))
+            source_note = job.get("source_worksheets") if outcome == "Skipped" else job.get("source_review_note")
+            summary.append([
+                self._cell(summary, outcome, self.outcome_fills.get(outcome)), job.get("source_year"),
+                job.get("source_type"), export_cell(job.get("source_file")), export_cell(job.get("contract_id")),
+                job.get("status"), job.get("source_rows"), job.get("output_rows"), job.get("review_count"),
+                job.get("effective_failure_code") or job.get("failure_code"),
+                self._cell(summary, source_note),
+            ])
+        summary.auto_filter.ref = f"A1:K{len(jobs) + 1}"
+        self.findings = self._sheet("Findings", EXPORT_COLUMNS)
+        self.finding_count = 0
+        self.finding_part = 1
+        self.dates = None
+        self.date_count = 0
+
+    def _cell(self, sheet, value, fill=None, wrap=False):
+        cell = WriteOnlyCell(sheet, value=export_cell(value))
+        if cell.data_type == "f":
+            cell.data_type = "s"
+        if fill is not None:
+            cell.fill = fill
+        if wrap:
+            cell.alignment = self.wrap
+        return cell
+
+    def _sheet(self, name, headers):
+        sheet = self.workbook.create_sheet(name)
+        sheet.freeze_panes = "A2"
+        header_cells = []
+        for col, title in enumerate(headers, 1):
+            cell = self._cell(sheet, title, self.header_fill)
+            cell.font = self.header_font
+            header_cells.append(cell)
+            width = 54 if title in self.wrapped | {"Original file", "Source note"} else max(15, len(title) + 2)
+            sheet.column_dimensions[get_column_letter(col)].width = width
+        sheet.append(header_cells)
+        return sheet
+
+    def _append(self, sheet, row):
+        cells = []
+        for name in EXPORT_COLUMNS:
+            fill = None
+            if name == "Outcome":
+                fill = self.outcome_fills.get(row.get(name))
+            elif name in self.attention:
+                fill = self.red if row.get("Finding type") == "Validation" else self.amber
+            elif name in self.coordinates:
+                fill = self.blue
+            elif name in self.missing and row.get("Missing input aliases"):
+                fill = self.red
+            cells.append(self._cell(sheet, row.get(name), fill, name in self.wrapped))
+        sheet.append(cells)
+
+    def _filter(self, sheet, count):
+        sheet.auto_filter.ref = f"A1:{get_column_letter(len(EXPORT_COLUMNS))}{count + 1}"
+
+    def append(self, row):
+        if self.finding_count == AUDIT_ROWS_PER_TAB:
+            self._filter(self.findings, self.finding_count)
+            self.finding_part += 1
+            self.findings = self._sheet(f"Findings {self.finding_part}", EXPORT_COLUMNS)
+            self.finding_count = 0
+        self._append(self.findings, row)
+        self.finding_count += 1
+        if row.get("Finding code") in DATE_FALLBACK_CODES:
+            if self.dates is None:
+                self.dates = self._sheet("Date Fallbacks", EXPORT_COLUMNS)
+            self._append(self.dates, row)
+            self.date_count += 1
+
+    def save(self, path: Path) -> None:
+        self._filter(self.findings, self.finding_count)
+        if self.dates is not None:
+            self._filter(self.dates, self.date_count)
+        self.workbook.save(path)
+
+
 class MigrationRepository:
     def __init__(self, register_path: Path = REGISTER_PATH) -> None:
         self.register_path = register_path
@@ -406,16 +639,10 @@ class MigrationRepository:
             "jobs": len(jobs),
         }
 
-    def summary(self) -> dict[str, Any]:
-        jobs = self._load_jobs()
+    @staticmethod
+    def _summary_metrics(jobs: list[dict[str, Any]]) -> dict[str, Any]:
         status_counts = Counter(str(job.get("status") or "UNKNOWN") for job in jobs)
         failure_counts = Counter(str(job.get("effective_failure_code") or "None") for job in jobs)
-        year_counts: Counter[str] = Counter()
-        for job in jobs:
-            source = str(job.get("source_workbook") or "")
-            match = re.search(r"[\\/]data[\\/](20\d{2})[\\/]", source, flags=re.IGNORECASE)
-            year_counts[match.group(1) if match else "Other"] += 1
-
         total_source_rows = sum(int(job.get("source_rows") or 0) for job in jobs)
         total_output_rows = sum(int(job.get("output_rows") or 0) for job in jobs)
         skipped = sum(1 for job in jobs if str(job.get("status") or "").startswith("SKIPPED_"))
@@ -431,18 +658,52 @@ class MigrationRepository:
             or job.get("failure_stage") in {"EXTRACTION", "EXCEL", "AUDIT"}
         )
         return {
-            "generatedAt": datetime.now().astimezone().isoformat(),
-            "registerPath": str(self.register_path),
             "totalJobs": len(jobs),
             "migrationJobs": len(jobs) - skipped,
             "skippedJobs": skipped,
             "completedJobs": completed,
+            "convertedOutputs": sum(
+                bool(job.get("output_exists")) and job.get("status") in {"PASSED", "PASSED_WITH_REVIEW", "FAILED_VALIDATION"}
+                for job in jobs
+            ),
             "technicalFailures": technical_failures,
             "sourceRows": total_source_rows,
             "outputRows": total_output_rows,
             "statusCounts": dict(status_counts),
             "failureCounts": dict(failure_counts),
-            "yearCounts": dict(sorted(year_counts.items())),
+        }
+
+    @property
+    def staged_laserscan_path(self) -> Path:
+        return self.register_path.parent / "2021" / "2021 LaserScan review candidates.xlsx"
+
+    def summary(self, *, include_staged_review: bool = False) -> dict[str, Any]:
+        jobs = self._load_jobs()
+        by_year = defaultdict(list)
+        for job in jobs:
+            by_year[job.get("source_year") or "Other"].append(job)
+        staged_review = None
+        if include_staged_review and self.staged_laserscan_path.is_file():
+            try:
+                workbook = load_workbook(self.staged_laserscan_path, read_only=True, data_only=True)
+                try:
+                    staged_review = {
+                        "year": "2021",
+                        "rows": max(0, (workbook["Laser-tagged candidates"].max_row or 1) - 1),
+                        "sourceFile": Path(workbook["Source and rules"]["B2"].value).name,
+                    }
+                finally:
+                    workbook.close()
+            except (OSError, BadZipFile, KeyError, TypeError, ValueError):
+                pass
+        return {
+            "generatedAt": datetime.now().astimezone().isoformat(),
+            "registerPath": str(self.register_path),
+            "registerAvailable": self.register_path.is_file(),
+            **self._summary_metrics(jobs),
+            "yearCounts": {year: len(items) for year, items in sorted(by_year.items())},
+            "yearSummaries": {year: self._summary_metrics(items) for year, items in by_year.items()},
+            "stagedReview": staged_review,
         }
 
     def jobs(self) -> list[dict[str, Any]]:
@@ -456,7 +717,7 @@ class MigrationRepository:
         except (ValueError, IndexError):
             raise KeyError(f"Unknown job: {job_id}") from None
 
-    def job_detail(self, job_id: str) -> dict[str, Any]:
+    def job_detail(self, job_id: str, *, findings_evidence_only: bool = False) -> dict[str, Any]:
         job = dict(self.job(job_id))
         source_path = safe_path(job.get("source_workbook"))
         output_path = safe_path(job.get("output_workbook"))
@@ -466,46 +727,73 @@ class MigrationRepository:
             "sourceSheets": workbook_sheet_names(source_path),
             "targetSheets": workbook_sheet_names(output_path),
             "mappings": [],
+            "mappingLimitReached": False,
             "rowLineage": [],
             "issues": [],
             "columnMapping": [],
             "performanceEvidence": [],
+            "rowTraceAvailable": False,
+            "auditAvailable": bool(audit_path and audit_path.is_file()),
+            "sourceNotes": [],
+            "sourceColumnHeaders": {},
         }
+        if source_path and source_path.is_relative_to(PROJECT_ROOT / "data"):
+            relative = source_path.relative_to(PROJECT_ROOT / "data")
+            if audit_path:
+                scan_path = audit_path.parent.parent / "source_scan.json"
+            else:
+                digest = hashlib.sha256(relative.as_posix().casefold().encode()).hexdigest()[:8]
+                scan_path = self.register_path.parent / relative.parts[0] / f"{source_path.stem[:55]}__{digest}" / "source_scan.json"
+            try:
+                scan = json.loads(scan_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                scan = None
+            if isinstance(scan, dict) and scan.get("migration_route") == "LASERSCAN_TEMPLATE_COPY":
+                detail["sourceNotes"] = scan.get("skipped", [])
+                match = next((item for item in scan.get("scans", []) if item["source_sheet"] == job.get("source_worksheets")), None)
+                if match and match["source_sheet"] in detail["sourceSheets"]:
+                    source_workbook = open_audit(source_path)
+                    try:
+                        headers = next(source_workbook[match["source_sheet"]].iter_rows(
+                            min_row=match["header_row"], max_row=match["header_row"], values_only=True), ())
+                        detail["sourceColumnHeaders"] = {i: str(value) for i, value in enumerate(headers, 1) if value}
+                    finally:
+                        source_workbook.close()
         if audit_path is None or not audit_path.is_file():
             return detail
 
-        workbook = load_workbook(audit_path, read_only=True, data_only=True)
+        laser = job.get("migration_route") == "LASERSCAN_TEMPLATE_COPY" and bool(job.get("output_rows"))
+        workbook = open_audit(audit_path)
         try:
+            detail["rowTraceAvailable"] = laser and "Field Comparison" in workbook.sheetnames
+            if laser and "Performance Evidence" in workbook.sheetnames:
+                first = row_dicts(workbook["Performance Evidence"], 1)
+                if first:
+                    detail["performanceCertainty"] = first[0].get("certainty")
             if "Field Comparison" in workbook.sheetnames:
-                mappings = row_dicts(workbook["Field Comparison"], MAX_LINEAGE_ROWS)
-                detail["mappings"] = [
-                    {
-                        "sourceSheet": row.get("source_sheet"),
-                        "sourceRow": row.get("source_excel_row"),
-                        "sourceColumn": row.get("source_column"),
-                        "sourceHeader": row.get("source_header"),
-                        "targetRow": row.get("target_row"),
-                        "targetColumn": row.get("target_col"),
-                        "targetHeader": row.get("target_header"),
-                        "category": row.get("category"),
-                        "oldValue": row.get("old_value"),
-                        "expectedValue": row.get("expected_value"),
-                        "persistedValue": row.get("persisted_value"),
-                        "status": row.get("persistence_status"),
-                        "treatment": row.get("treatment"),
-                        "sourceUnit": row.get("source_unit"),
-                        "reason": row.get("reason"),
-                        "sourceInputs": row.get("source_inputs"),
-                    }
-                    for row in mappings
-                ]
+                if not laser:
+                    mappings = row_dicts(workbook["Field Comparison"], MAX_LINEAGE_ROWS + 1)
+                    detail["mappingLimitReached"] = len(mappings) > MAX_LINEAGE_ROWS or "Field Comparison 2" in workbook.sheetnames
+                    detail["mappings"] = [comparison_mapping(row) for row in mappings[:MAX_LINEAGE_ROWS]]
             if "Row Lineage" in workbook.sheetnames:
                 detail["rowLineage"] = row_dicts(workbook["Row Lineage"])
             if "Column Mapping" in workbook.sheetnames:
                 detail["columnMapping"] = row_dicts(workbook["Column Mapping"])
 
-            if "Performance Evidence" in workbook.sheetnames:
-                performance = row_dicts(workbook["Performance Evidence"])
+            validation_rows = [row for sheet in audit_tabs(workbook, "Validation Failures") for row in row_dicts(sheet)]
+            if "Performance Evidence" in workbook.sheetnames and not laser:
+                related_cells = {(int(row.get("target_row") or 0), int(row.get("target_col") or 0))
+                                 for row in validation_rows}
+
+                def relevant_evidence(row):
+                    cell = (int(row.get("target_excel_row") or 0),
+                            PERFORMANCE_TARGET_COLUMNS.get(str(row.get("field") or "")))
+                    return cell in related_cells
+
+                performance = row_dicts(
+                    workbook["Performance Evidence"],
+                    include=relevant_evidence if findings_evidence_only else None,
+                ) if related_cells or not findings_evidence_only else []
                 for row in performance:
                     row["target_col"] = PERFORMANCE_TARGET_COLUMNS.get(str(row.get("field") or ""))
                 detail["performanceEvidence"] = performance
@@ -520,6 +808,8 @@ class MigrationRepository:
                 for row in detail["mappings"]
                 if row.get("targetRow") and row.get("targetColumn")
             }
+            column_headers = {int(row["target_col"]): row.get("target_name") for row in detail["columnMapping"]
+                              if row.get("target_col")}
             mappings_by_cell = {
                 (int(row.get("targetRow") or 0), int(row.get("targetColumn") or 0)): row
                 for row in detail["mappings"]
@@ -532,18 +822,17 @@ class MigrationRepository:
             }
 
             issues: list[dict[str, Any]] = []
-            if "Validation Failures" in workbook.sheetnames:
-                for row in row_dicts(workbook["Validation Failures"]):
-                    target_row = int(row.get("target_row") or 0)
-                    target_col = int(row.get("target_col") or 0)
-                    evidence = performance_by_cell.get((target_row, target_col))
-                    if evidence:
-                        row["performance_evidence"] = evidence
-                        row["reason"] = evidence.get("reason") or row.get("reason")
-                    row["target_header"] = target_headers.get((target_row, target_col))
-                    issues.append({"kind": "validation", **row})
-            if "Review Items" in workbook.sheetnames:
-                for row in row_dicts(workbook["Review Items"]):
+            for row in validation_rows:
+                target_row = int(row.get("target_row") or 0)
+                target_col = int(row.get("target_col") or 0)
+                evidence = performance_by_cell.get((target_row, target_col))
+                if evidence:
+                    row["performance_evidence"] = evidence
+                    row["reason"] = evidence.get("reason") or row.get("reason")
+                row["target_header"] = target_headers.get((target_row, target_col)) or column_headers.get(target_col)
+                issues.append({"kind": "validation", **row})
+            for sheet in audit_tabs(workbook, "Review Items"):
+                for row in row_dicts(sheet):
                     code = str(row.get("issue_code") or "")
                     if not row.get("target_row") and row.get("source_row"):
                         row["target_row"] = lineage_by_source.get(
@@ -566,19 +855,44 @@ class MigrationRepository:
                                 get_column_letter(column): mappings_by_cell.get((target_row, column), {}).get("persistedValue")
                                 for column in (84, 83, 90, 91, 92)
                             }
-                    row["target_header"] = target_headers.get((target_row, target_col))
+                    row["target_header"] = target_headers.get((target_row, target_col)) or column_headers.get(target_col)
                     issues.append({"kind": "review", **row})
             detail["issues"] = issues
         finally:
             workbook.close()
         return detail
 
+    def audit_trace(self, job_id: str, target_row: int) -> dict[str, Any]:
+        job = self.job(job_id)
+        audit_path = safe_path(job.get("audit_workbook"))
+        if job.get("migration_route") != "LASERSCAN_TEMPLATE_COPY" or not 6 <= target_row < 6 + int(job.get("output_rows") or 0):
+            raise ValueError("Choose a migrated LaserScan data row")
+        if not audit_path or not audit_path.is_file():
+            raise FileNotFoundError("The calculation audit is unavailable")
+        workbook = open_audit(audit_path)
+        try:
+            fields = laser_audit_row(workbook, "Field Comparison", target_row, 94, "target_row")
+            performance = laser_audit_row(workbook, "Performance Evidence", target_row, 6, "target_excel_row")
+            for row in performance:
+                row["target_col"] = PERFORMANCE_TARGET_COLUMNS.get(row.get("field"))
+            return {"mappings": [comparison_mapping(item) for item in fields], "performanceEvidence": performance}
+        finally:
+            workbook.close()
+
     def export_rows_for_job(self, job: dict[str, Any]) -> list[dict[str, Any]]:
         audit_path = safe_path(job.get("audit_workbook"))
         if audit_path is None or not audit_path.is_file():
-            return []
+            if not str(job.get("status") or "").startswith("FAILED"):
+                return []
+            return [{
+                "Outcome": outcome_category(job.get("status")), "Year": job.get("source_year"),
+                "Type": job.get("source_type"), "Original file": job.get("source_file"),
+                "Contract": job.get("contract_id"), "Migration status": job.get("status"),
+                "Finding type": "Source", "Finding code": job.get("failure_code"),
+                "Reason": job.get("error"),
+            }]
 
-        workbook = load_workbook(audit_path, read_only=True, data_only=True)
+        workbook = open_audit(audit_path)
         try:
             column_mapping = row_dicts(workbook["Column Mapping"]) if "Column Mapping" in workbook.sheetnames else []
             columns = {
@@ -592,24 +906,54 @@ class MigrationRepository:
                 for row in lineage_rows
                 if row.get("source_row") and row.get("target_row")
             }
-            comparison_rows = row_dicts(workbook["Field Comparison"]) if "Field Comparison" in workbook.sheetnames else []
+            validation_rows = [row for sheet in audit_tabs(workbook, "Validation Failures") for row in row_dicts(sheet)]
+            review_rows = [row for sheet in audit_tabs(workbook, "Review Items") for row in row_dicts(sheet)]
+            affected_performance = {
+                (row.get("target_row"), row.get("target_col")) for row in validation_rows
+                if row.get("target_col") in PERFORMANCE_TARGET_COLUMNS.values()
+            }
+            performance_rows = [row for sheet in audit_tabs(workbook, "Performance Evidence")
+                                for row in row_dicts(sheet, include=lambda row:
+                                    (row.get("target_excel_row"), PERFORMANCE_TARGET_COLUMNS.get(row.get("field"))) in affected_performance)]
+            performance_by_cell = {(row["target_excel_row"], PERFORMANCE_TARGET_COLUMNS[row["field"]]): row
+                                   for row in performance_rows}
+            needed_columns = defaultdict(set)
+            needed_sources = set()
+            for issue in validation_rows:
+                row, col = issue.get("target_row"), issue.get("target_col")
+                evidence = performance_by_cell.get((row, col))
+                needed_columns[row].add(col)
+                needed_columns[row].update(performance_related_columns(evidence) if evidence
+                                           else CALCULATION_PREREQUISITES.get(col, ()))
+            for issue in review_rows:
+                row = issue.get("target_row") or lineage.get((issue.get("source_sheet"), issue.get("source_row")))
+                code = issue.get("issue_code")
+                col = issue.get("target_col") or REVIEW_TARGET_COLUMNS.get(code)
+                needed_columns[row].add(col)
+                if code == "LEGACY_PEAK_POF_RETAINED":
+                    needed_columns[row].update((35, 36, 37, 26))
+                if code in {"MANUAL_RCA_REQUIRED", "EXISTING_RCA_CATEGORY_FALLBACK", "RCA_MAPPING_REVIEW_REQUIRED", "RCA_PAIR_MISMATCH"}:
+                    needed_columns[row].update((83, 84))
+                if code == "PERIOD_INFERRED_FROM_ILI_RECEIVE_DATE":
+                    needed_columns[row].add(11)
+                if issue.get("source_column"):
+                    needed_sources.add((row, issue.get("source_sheet"), issue["source_column"]))
+
+            def needed(comparison):
+                row = comparison.get("target_row")
+                return (comparison.get("target_col") in needed_columns.get(row, ())
+                        or (row, comparison.get("source_sheet"), comparison.get("source_column")) in needed_sources)
+
             comparisons_by_target: dict[tuple[int, int], list[dict[str, Any]]] = {}
             comparisons_by_source: dict[tuple[int, str, int], dict[str, Any]] = {}
-            for comparison in comparison_rows:
-                key = (int(comparison.get("target_row") or 0), int(comparison.get("target_col") or 0))
-                if key[0] and key[1]:
-                    comparisons_by_target.setdefault(key, []).append(comparison)
-                source_key = (key[0], str(comparison.get("source_sheet") or ""), int(comparison.get("source_column") or 0))
-                if source_key[0] and source_key[1] and source_key[2]:
-                    comparisons_by_source[source_key] = comparison
-            performance_rows = row_dicts(workbook["Performance Evidence"]) if "Performance Evidence" in workbook.sheetnames else []
-            performance_by_cell: dict[tuple[int, int], dict[str, Any]] = {}
-            for evidence in performance_rows:
-                target_column = PERFORMANCE_TARGET_COLUMNS.get(str(evidence.get("field") or ""))
-                target_row = int(evidence.get("target_excel_row") or 0)
-                if target_row and target_column:
-                    evidence["target_col"] = target_column
-                    performance_by_cell[(target_row, target_column)] = evidence
+            for sheet in audit_tabs(workbook, "Field Comparison"):
+                for comparison in iter_records(sheet, include=needed):
+                    key = (int(comparison.get("target_row") or 0), int(comparison.get("target_col") or 0))
+                    if key[0] and key[1]:
+                        comparisons_by_target.setdefault(key, []).append(comparison)
+                    source_key = (key[0], str(comparison.get("source_sheet") or ""), int(comparison.get("source_column") or 0))
+                    if source_key[0] and source_key[1] and source_key[2]:
+                        comparisons_by_source[source_key] = comparison
 
             def column_name(column: int) -> str:
                 return str(columns.get(column, {}).get("target_name") or f"Column {get_column_letter(column)}")
@@ -726,8 +1070,8 @@ class MigrationRepository:
                 }
 
             results: list[dict[str, Any]] = []
-            if "Validation Failures" in workbook.sheetnames:
-                for issue in row_dicts(workbook["Validation Failures"]):
+            if validation_rows:
+                for issue in validation_rows:
                     target_row = int(issue.get("target_row") or 0)
                     target_col = int(issue.get("target_col") or 0)
                     evidence = performance_by_cell.get((target_row, target_col))
@@ -760,8 +1104,8 @@ class MigrationRepository:
                             add_required_inputs(row, target_row, CALCULATION_PREREQUISITES[target_col])
                     results.append(row)
 
-            if "Review Items" in workbook.sheetnames:
-                for issue in row_dicts(workbook["Review Items"]):
+            if review_rows:
+                for issue in review_rows:
                     code = str(issue.get("issue_code") or "REVIEW_REQUIRED")
                     source_sheet = str(issue.get("source_sheet") or "")
                     source_row = int(issue.get("source_row") or 0)
@@ -989,7 +1333,9 @@ class MigrationRepository:
         if not destination.exists():
             staging.replace(destination)
             return
-        backup = destination.with_name(f".{destination.name}.previous-{os.getpid()}-{uuid.uuid4().hex[:8]}")
+        # Match the staging name length so Windows can still reach deep files
+        # after the old package has been renamed.
+        backup = destination.with_name(f".b-{uuid.uuid4().hex[:8]}")
         if backup.exists():
             raise FileExistsError(f"An earlier Emma package backup needs attention: {backup}")
         try:
@@ -1015,14 +1361,21 @@ class MigrationRepository:
                     print(f"[Emma review] New package is ready at {destination}; "
                           f"old backup remains at {backup}: {exc}", flush=True)
 
-    def build_emma_review_tree(self, destination: Path) -> Path:
+    def build_emma_review_tree(
+        self, destination: Path, *, emat: MigrationRepository | None = None, staged_laserscan: Path | None = None,
+        mapping_review: Path | None = None,
+    ) -> Path:
         destination = destination.resolve()
         destination.parent.mkdir(parents=True, exist_ok=True)
         # A short staging name keeps the same path budget as emma-review on Windows.
         staging = Path(tempfile.mkdtemp(prefix=".e-", dir=destination.parent))
         longest_root = max((staging, destination), key=lambda path: len(str(path)))
         jobs = [dict(job) for job in self.jobs()]
-        all_findings: list[dict[str, Any]] = []
+        if emat is not None:
+            overlap_notes = emat.source_overlap_notes()
+            jobs.extend({**job, "source_type": "LaserScan", "source_review_note": overlap_notes.get(
+                str(safe_path(job.get("source_workbook"))).casefold())} for job in emat.jobs())
+        combined = EmmaFindingsWriter(jobs)
         source_groups: dict[tuple[str, str, str, str], set[str]] = {}
         source_limits: dict[tuple[str, str, str, str, str], int] = {}
         for job in jobs:
@@ -1036,15 +1389,16 @@ class MigrationRepository:
             year = str(job.get("source_year") or "unknown-year")
             group = (type_name, outcome, year, source_name)
             source_groups.setdefault(group, set()).add(source_value)
-            contract = compact_filename(job.get("contract_id") or job.get("source_file"), "unknown-contract")
+            contract = compact_filename(job.get("contract_id"), "source-review")
             output_path = safe_path(job.get("output_workbook"))
             output_name = f"{contract}_corr_mfl{output_path.suffix.lower()}" if output_path else ""
             finding_name = f"{contract}_migration_findings.xlsx"
             # Each descendant carries its own original. Reserve enough space for
             # the contract folder and the longest of its three filenames.
-            original_length = len(source_path.name) + 10 if source_path else 0
-            tail_length = len(contract) + 5 + max(original_length, len(output_name), len(finding_name))
             parent = longest_root / type_name / outcome / year
+            max_original_length = 250 - len(str(parent)) - len(contract) - 19
+            original_length = min(len(source_path.name) + 10, max_original_length) if source_path else 0
+            tail_length = len(contract) + 5 + max(original_length, len(output_name), len(finding_name))
             limit = 250 - len(str(parent)) - 2 - tail_length
             key = (*group, source_value)
             source_limits[key] = min(source_limits.get(key, 110), limit)
@@ -1057,7 +1411,7 @@ class MigrationRepository:
                 print(f"[Emma review {index}/{len(jobs)}] {job.get('contract_id') or job.get('source_file')}", flush=True)
             # Keep the whole package path within Windows' usual 260-character
             # limit for long multi-contract worksheet labels.
-            contract = compact_filename(job.get("contract_id") or job.get("source_file"), "unknown-contract")
+            contract = compact_filename(job.get("contract_id"), "source-review")
             type_name = source_type_slug(job.get("source_type"))
             year = str(job.get("source_year") or "unknown-year")
             source_path = safe_path(job.get("source_workbook"))
@@ -1084,29 +1438,72 @@ class MigrationRepository:
                 original_name = (f"original__{source_path.name}"
                                  if source_path.name.casefold() == output_name.casefold()
                                  else source_path.name)
+                final_folder = longest_root / folder.relative_to(staging)
+                max_filename = 250 - len(str(final_folder)) - 1
+                if len(original_name) > max_filename:
+                    stem = bounded_migration_folder_name(Path(original_name).stem, max_filename - len(source_path.suffix))
+                    original_name = stem + source_path.suffix
                 shutil.copy2(source_path, folder / original_name)
             if output_path and output_path.is_file():
                 shutil.copy2(output_path, folder / output_name)
+            if job.get("output_digest") and (not output_path or not output_path.is_file()):
+                raise FileNotFoundError(f"Saved migration workbook missing: {job.get('output_workbook')}")
             rows = self.export_rows_for_job(job)
-            all_findings.extend(rows)
-            xlsx_name = f"{contract}_migration_findings.xlsx"
-            (folder / xlsx_name).write_bytes(self._workbook_bytes(self._handoff_workbook([job], rows)))
+            individual = EmmaFindingsWriter([job])
+            for row in rows:
+                individual.append(row)
+                combined.append(row)
+            individual.save(folder / f"{contract}_migration_findings.xlsx")
+        if staged_laserscan is not None and staged_laserscan.is_file():
+            review = load_workbook(staged_laserscan, read_only=True)
+            try:
+                original = Path(review["Source and rules"]["B2"].value)
+            finally:
+                review.close()
+            prefix = staging / "laserscan" / "review-items" / "2021"
+            source_label = bounded_migration_folder_name(original.stem, 45)
+            folder = prefix / source_label / "source-review"
+            folder.mkdir(parents=True)
+            original_name = bounded_migration_folder_name(original.stem, 45) + original.suffix
+            shutil.copy2(original, folder / original_name)
+            shutil.copy2(staged_laserscan, folder / staged_laserscan.name)
         print("[Emma review] Building combined findings workbook", flush=True)
-        (staging / "DIGDB_migration_handoff.xlsx").write_bytes(
-            self._workbook_bytes(self._handoff_workbook(jobs, all_findings))
-        )
+        combined.save(staging / "DIGDB_migration_handoff.xlsx")
+        if mapping_review is not None and mapping_review.is_file():
+            shutil.copy2(mapping_review, staging / mapping_review.name)
         (staging / "README.txt").write_text(
             "DIGDB Emma review package\n\n"
             "Folders are organised as <file-type>/<no-findings|review-items|validation-gaps|conversion-error>/<year>/<original-file-name>/<contract>.\n"
-            "No findings, review items and validation gaps all contain a saved migrated workbook; a validation gap is not a failed conversion.\n"
+            "Open the File Summary and Findings tabs for the outcome of each source, including jobs held before a workbook could be created.\n"
             "Each contract folder contains the original workbook, its migrated workbook when available, and a styled .xlsx findings workbook.\n"
+            "The 2021 LaserScan source-review folder contains staged evidence for the mixed Enbridge workbook. Its rows are pending approval for template conversion.\n"
             "If the original and migrated filenames would collide, the original is prefixed original__.\n"
-            "Very long folder names are shortened with a stable hash to keep Windows paths usable.\n"
+            "Very long original filenames or folder names are shortened with a stable hash to keep Windows paths usable. The register preserves the original name.\n"
             "Open DIGDB_migration_handoff.xlsx for the complete filterable register.\n",
             encoding="utf-8",
         )
         self._deploy_emma_review_tree(staging, destination)
         return destination
+
+    def source_overlap_notes(self) -> dict[str, str]:
+        report = self.register_path.with_name("LaserScan provenance and verification.xlsx")
+        if not report.is_file():
+            return {}
+        workbook = load_workbook(report, data_only=True)
+        notes = defaultdict(list)
+        try:
+            if "Repeated feature listings" not in workbook.sheetnames:
+                return {}
+            for row in workbook["Repeated feature listings"].iter_rows(min_row=2):
+                if not row[9].hyperlink or not row[10].hyperlink:
+                    continue
+                for link, year, other_name in ((row[9], row[3].value, row[4].value),
+                                               (row[10], row[1].value, row[2].value)):
+                    source = (report.parent / link.hyperlink.target).resolve()
+                    notes[str(source).casefold()].append(f"{row[7].value:,} matching rows with {year} {other_name}.")
+        finally:
+            workbook.close()
+        return {source: " ".join(items) + " Confirm the intended report before release." for source, items in notes.items()}
 
     def grid(
         self,
@@ -1174,7 +1571,28 @@ class MigrationRepository:
             workbook.close()
 
 
+def build_latest_emma_review(project_root: Path, *, register: Path | None = None) -> Path:
+    """Package the saved Non-LaserScan and LaserScan batches side by side."""
+    nonlaser = register or latest_complete_register(project_root)
+    if not nonlaser.is_file():
+        raise FileNotFoundError(f"Non-LaserScan migration register missing: {nonlaser}")
+    laser = latest_emat_register(project_root)
+    emat = MigrationRepository(laser) if laser.is_file() else None
+    return MigrationRepository(nonlaser).build_emma_review_tree(
+        project_root / "discovery_output" / "emma-review", emat=emat,
+        staged_laserscan=emat.staged_laserscan_path if emat else None,
+        mapping_review=nonlaser.parent / "migration_mapping_review.xlsx",
+    )
+
+
 REPOSITORY = MigrationRepository()
+EXPLICIT_EMAT = EXPLICIT_OUTPUT_ROOT and _is_emat_folder(Path(EXPLICIT_OUTPUT_ROOT).name)
+REPOSITORIES = {
+    "non-laserscan": MigrationRepository(latest_complete_register(PROJECT_ROOT)) if EXPLICIT_EMAT else REPOSITORY,
+    "emat": MigrationRepository(latest_emat_register(
+        PROJECT_ROOT, os.environ.get("DIGDB_EMAT_OUTPUT_ROOT") or (EXPLICIT_OUTPUT_ROOT if EXPLICIT_EMAT else None),
+    )),
+}
 
 
 class RequestHandler(BaseHTTPRequestHandler):
@@ -1204,20 +1622,62 @@ class RequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def send_workbook(self, path: Path, filename: str) -> None:
+        with path.open("rb") as stream:
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+            self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+            self.send_header("Content-Length", str(os.fstat(stream.fileno()).st_size))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            try:
+                shutil.copyfileobj(stream, self.wfile)
+            except ConnectionError:
+                return
+
     def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
         parsed = urlparse(self.path)
+        path = parsed.path
+        scoped = re.match(r"^/api/(non-laserscan|emat)(?=/)", path)
+        emat_scope = scoped is not None and scoped[1] == "emat"
+        repository = REPOSITORY
+        if scoped:
+            repository = REPOSITORIES[scoped[1]]
+            path = "/api" + path[scoped.end():]
         try:
-            if parsed.path == "/api/health":
-                self.send_json(REPOSITORY.health())
+            if path == "/api/health":
+                self.send_json(repository.health())
                 return
-            if parsed.path == "/api/summary":
-                self.send_json(REPOSITORY.summary())
+            if path == "/api/summary":
+                self.send_json(repository.summary(include_staged_review=emat_scope))
                 return
-            if parsed.path == "/api/jobs":
-                self.send_json(REPOSITORY.jobs())
+            if path == "/api/jobs":
+                self.send_json(repository.jobs())
                 return
-            if parsed.path == "/api/exports/migration-findings.xlsx":
-                filename, body = REPOSITORY.bulk_findings_xlsx()
+            if path == "/api/exports/register.xlsx":
+                self.send_workbook(repository.register_path, "migration_master_register.xlsx")
+                return
+            if emat_scope and path == "/api/exports/staged-review.xlsx":
+                review_path = repository.staged_laserscan_path.resolve()
+                if not review_path.is_relative_to(repository.register_path.parent.resolve()):
+                    raise FileNotFoundError("This run has no staged LaserScan review workbook")
+                self.send_workbook(review_path, repository.staged_laserscan_path.name)
+                return
+
+            audit_match = re.fullmatch(r"/api/jobs/([^/]+)/audit\.xlsx", path)
+            if audit_match:
+                job = repository.job(unquote(audit_match.group(1)))
+                audit_path = safe_path(job.get("audit_workbook"))
+                if (audit_path is None or audit_path.suffix.casefold() != ".xlsx"
+                        or not audit_path.is_relative_to(repository.register_path.parent.resolve())
+                        or not audit_path.is_file()):
+                    raise FileNotFoundError("This job has no audit workbook")
+                contract = compact_filename(job.get("contract_id"), f"job_{job['job_id']}")
+                self.send_workbook(audit_path, f"{contract}_migration_audit.xlsx")
+                return
+
+            if path == "/api/exports/migration-findings.xlsx":
+                filename, body = repository.bulk_findings_xlsx()
                 self.send_download(
                     filename,
                     body,
@@ -1225,15 +1685,15 @@ class RequestHandler(BaseHTTPRequestHandler):
                 )
                 return
 
-            csv_match = re.fullmatch(r"/api/jobs/([^/]+)/findings\.csv", parsed.path)
+            csv_match = re.fullmatch(r"/api/jobs/([^/]+)/findings\.csv", path)
             if csv_match:
-                filename, body = REPOSITORY.job_findings_csv(unquote(csv_match.group(1)))
+                filename, body = repository.job_findings_csv(unquote(csv_match.group(1)))
                 self.send_download(filename, body, "text/csv; charset=utf-8")
                 return
 
-            xlsx_match = re.fullmatch(r"/api/jobs/([^/]+)/findings\.xlsx", parsed.path)
+            xlsx_match = re.fullmatch(r"/api/jobs/([^/]+)/findings\.xlsx", path)
             if xlsx_match:
-                filename, body = REPOSITORY.job_findings_xlsx(unquote(xlsx_match.group(1)))
+                filename, body = repository.job_findings_xlsx(unquote(xlsx_match.group(1)))
                 self.send_download(
                     filename,
                     body,
@@ -1241,12 +1701,21 @@ class RequestHandler(BaseHTTPRequestHandler):
                 )
                 return
 
-            detail_match = re.fullmatch(r"/api/jobs/([^/]+)", parsed.path)
+            detail_match = re.fullmatch(r"/api/jobs/([^/]+)", path)
             if detail_match:
-                self.send_json(REPOSITORY.job_detail(unquote(detail_match.group(1))))
+                findings_only = parse_qs(parsed.query).get("findingsEvidence") == ["1"]
+                self.send_json(repository.job_detail(
+                    unquote(detail_match.group(1)), findings_evidence_only=findings_only,
+                ))
                 return
 
-            grid_match = re.fullmatch(r"/api/jobs/([^/]+)/grid", parsed.path)
+            trace_match = re.fullmatch(r"/api/jobs/([^/]+)/trace", path)
+            if trace_match:
+                query = parse_qs(parsed.query)
+                self.send_json(repository.audit_trace(unquote(trace_match.group(1)), int(query.get("row", ["0"])[0])))
+                return
+
+            grid_match = re.fullmatch(r"/api/jobs/([^/]+)/grid", path)
             if grid_match:
                 query = parse_qs(parsed.query)
                 side = query.get("side", ["source"])[0]
@@ -1255,7 +1724,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                 sheet = query.get("sheet", [""])[0]
                 if not sheet:
                     raise ValueError("sheet is required")
-                payload = REPOSITORY.grid(
+                payload = repository.grid(
                     unquote(grid_match.group(1)),
                     side,
                     sheet,
@@ -1267,7 +1736,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                 self.send_json(payload)
                 return
 
-            if parsed.path.startswith("/api/"):
+            if path.startswith("/api/"):
                 self.send_error_json(HTTPStatus.NOT_FOUND, "API endpoint not found")
                 return
             self.serve_static(parsed.path)

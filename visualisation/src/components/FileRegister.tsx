@@ -25,7 +25,7 @@ import {
 import DownloadOutlinedIcon from '@mui/icons-material/DownloadOutlined'
 import SearchIcon from '@mui/icons-material/Search'
 import VisibilityOutlinedIcon from '@mui/icons-material/VisibilityOutlined'
-import type { Job } from '../types'
+import type { Dataset, Job } from '../types'
 import { api } from '../api'
 
 type Outcome = 'ALL' | 'No findings' | 'Review items' | 'Validation gaps' | 'Conversion error' | 'Skipped' | 'In progress'
@@ -48,7 +48,9 @@ const outcomeColor = (outcome: Exclude<Outcome, 'ALL'>): 'success' | 'warning' |
   return 'default'
 }
 
-export default function FileRegister({ jobs, onInspect }: { jobs: Job[]; onInspect: (job: Job) => void }) {
+export default function FileRegister({ dataset, jobs, onInspect }: { dataset: Dataset; jobs: Job[]; onInspect: (job: Job) => void }) {
+  const scopedApi = api[dataset]
+  const isEmat = dataset === 'emat'
   const [outcome, setOutcome] = useState<Outcome>('ALL')
   const [search, setSearch] = useState('')
   const [cause, setCause] = useState('ALL')
@@ -75,7 +77,7 @@ export default function FileRegister({ jobs, onInspect }: { jobs: Job[]; onInspe
     setBulkDownloading(true)
     setDownloadError('')
     try {
-      const response = await fetch(api.bulkFindingsXlsxUrl)
+      const response = await fetch(scopedApi.bulkFindingsXlsxUrl)
       if (!response.ok) throw new Error(`Export failed (${response.status})`)
       const blobUrl = URL.createObjectURL(await response.blob())
       const link = document.createElement('a')
@@ -94,16 +96,20 @@ export default function FileRegister({ jobs, onInspect }: { jobs: Job[]; onInspe
 
   return (
     <Stack spacing={1.5}>
-      <Alert severity="info">
-        <strong>Emma handoff:</strong> download the colour-coded bulk workbook, or use a row’s Excel button for one original file. CSV remains available for data processing but cannot contain formatting.
-      </Alert>
+      {isEmat ? (
+        <Alert severity="info">Excel audits contain the full row-by-row evidence for each migrated workbook.</Alert>
+      ) : (
+        <Alert severity="info">
+          <strong>Emma handoff:</strong> download the colour-coded bulk workbook, or use a row’s Excel button for one original file. CSV remains available for data processing but cannot contain formatting.
+        </Alert>
+      )}
       {downloadError && <Alert severity="error" onClose={() => setDownloadError('')}>{downloadError}</Alert>}
       <Card>
         <CardContent>
           <Stack direction={{ xs: 'column', lg: 'row' }} justifyContent="space-between" gap={1.5} mb={1.5}>
             <Box>
               <Typography variant="h6">File register</Typography>
-              <Typography color="text.secondary" variant="body2">No findings, Review items and Validation gaps all have a saved migrated workbook. Validation gaps identify requirements still unresolved.</Typography>
+              <Typography color="text.secondary" variant="body2">Validation gaps identify requirements still unresolved. Some source files are held for review before conversion.</Typography>
               <Typography color="text.secondary" variant="body2">
                 {filtered.length} visible files · original filename retained for discussion and traceability
               </Typography>
@@ -121,14 +127,18 @@ export default function FileRegister({ jobs, onInspect }: { jobs: Job[]; onInspe
                 <MenuItem value="ALL">All causes</MenuItem>
                 {causes.map((item) => <MenuItem key={item} value={item}>{item.replaceAll('_', ' ')}</MenuItem>)}
               </TextField>
-              <Button
+              {isEmat ? (
+                <Button variant="contained" href={scopedApi.registerXlsxUrl} download startIcon={<DownloadOutlinedIcon />}>
+                  Download full register
+                </Button>
+              ) : <Button
                 variant="contained"
                 onClick={downloadBulkHandoff}
                 disabled={bulkDownloading}
                 startIcon={bulkDownloading ? <CircularProgress size={16} color="inherit" /> : <DownloadOutlinedIcon />}
               >
-                {bulkDownloading ? 'Preparing handoff…' : 'Download Emma handoff'}
-              </Button>
+                {bulkDownloading ? 'Preparing handoff…' : 'Download full Emma handoff'}
+              </Button>}
             </Stack>
           </Stack>
 
@@ -175,32 +185,33 @@ export default function FileRegister({ jobs, onInspect }: { jobs: Job[]; onInspe
                       <TableCell>{job.contract_id ?? '—'}</TableCell>
                       <TableCell>{job.output_rows ?? '—'} / {job.source_rows ?? '—'}</TableCell>
                       <TableCell>{job.review_count ?? 0}</TableCell>
-                      <TableCell>{(job.primary_cause ?? job.failure_code)?.replaceAll('_', ' ') ?? '—'}</TableCell>
+                      <TableCell>{(job.primary_cause ?? job.failure_code)?.replaceAll('_', ' ')
+                        ?? (isEmat && category === 'Skipped' ? job.source_worksheets : null) ?? '—'}</TableCell>
                       <TableCell align="right">
                         <Stack direction="row" justifyContent="flex-end" gap={0.5}>
                           <Button size="small" startIcon={<VisibilityOutlinedIcon />} onClick={() => onInspect(job)} disabled={!job.audit_exists && !job.source_exists}>
                             Inspect
                           </Button>
-                          <Tooltip title={job.audit_exists ? 'Download this file’s colour-coded row and column findings as Excel' : 'No audit findings file is available'}>
+                          <Tooltip title={job.audit_exists ? (isEmat ? 'Download the saved Excel audit workbook' : 'Download this file’s colour-coded row and column findings as Excel') : 'No audit findings file is available'}>
                             <span>
                               <Button
                                 size="small"
                                 component="a"
-                                href={job.audit_exists ? api.jobFindingsXlsxUrl(job.job_id) : undefined}
+                                href={job.audit_exists ? (isEmat ? scopedApi.jobAuditXlsxUrl(job.job_id) : scopedApi.jobFindingsXlsxUrl(job.job_id)) : undefined}
                                 download
                                 disabled={!job.audit_exists}
                                 startIcon={<DownloadOutlinedIcon />}
                               >
-                                Excel
+                                {isEmat ? 'Excel audit' : 'Excel'}
                               </Button>
                             </span>
                           </Tooltip>
-                          <Tooltip title={job.audit_exists ? 'Download this file’s row and column findings as CSV' : 'No audit findings file is available'}>
+                          {!isEmat && <Tooltip title={job.audit_exists ? 'Download this file’s row and column findings as CSV' : 'No audit findings file is available'}>
                             <span>
                               <Button
                                 size="small"
                                 component="a"
-                                href={job.audit_exists ? api.jobFindingsCsvUrl(job.job_id) : undefined}
+                                href={job.audit_exists ? scopedApi.jobFindingsCsvUrl(job.job_id) : undefined}
                                 download
                                 disabled={!job.audit_exists}
                                 startIcon={<DownloadOutlinedIcon />}
@@ -208,7 +219,7 @@ export default function FileRegister({ jobs, onInspect }: { jobs: Job[]; onInspe
                                 CSV
                               </Button>
                             </span>
-                          </Tooltip>
+                          </Tooltip>}
                         </Stack>
                       </TableCell>
                     </TableRow>

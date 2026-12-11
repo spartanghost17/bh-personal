@@ -1,16 +1,21 @@
+import { useState } from 'react'
 import {
   Alert,
   Box,
+  Button,
   Card,
   CardContent,
   Chip,
   Grid,
+  MenuItem,
   Stack,
   Tab,
   Tabs,
+  TextField,
   Typography,
 } from '@mui/material'
-import type { Job, Summary } from '../types'
+import type { Dataset, Job, Summary, SummaryMetrics } from '../types'
+import { api } from '../api'
 import FileRegister from './FileRegister'
 
 const STATUS_COLORS: Record<string, string> = {
@@ -30,11 +35,18 @@ const statusLabel = (status: string): string => {
 }
 
 interface DashboardProps {
+  dataset: Dataset
   view: 'overview' | 'files'
   onViewChange: (view: 'overview' | 'files') => void
   summary: Summary
   jobs: Job[]
   onInspect: (job: Job) => void
+}
+
+const MIGRATION_YEARS = ['2021', '2022', '2023', '2024', '2025']
+const EMPTY_YEAR: SummaryMetrics = {
+  totalJobs: 0, migrationJobs: 0, skippedJobs: 0, completedJobs: 0, convertedOutputs: 0,
+  technicalFailures: 0, sourceRows: 0, outputRows: 0, statusCounts: {}, failureCounts: {},
 }
 
 function MetricCard({ label, value, note }: { label: string; value: string | number; note: string }) {
@@ -49,9 +61,15 @@ function MetricCard({ label, value, note }: { label: string; value: string | num
   )
 }
 
-export default function Dashboard({ summary, jobs, onInspect, view, onViewChange }: DashboardProps) {
-  const statuses = Object.entries(summary.statusCounts).map(([name, value]) => ({ name, value }))
-  const failures = Object.entries(summary.failureCounts)
+export default function Dashboard({ dataset, summary, jobs, onInspect, view, onViewChange }: DashboardProps) {
+  const [year, setYear] = useState('all')
+  const availableYears = [...new Set([...MIGRATION_YEARS, ...Object.keys(summary.yearCounts)])].sort()
+  const yearJobs = year === 'all' ? jobs : jobs.filter((job) => (job.source_year || 'Other') === year)
+  const metrics = year === 'all' ? summary : summary.yearSummaries?.[year] ?? EMPTY_YEAR
+  const staged = summary.stagedReview
+  const showStaged = staged && (year === 'all' || year === staged.year)
+  const statuses = Object.entries(metrics.statusCounts).map(([name, value]) => ({ name, value }))
+  const failures = Object.entries(metrics.failureCounts)
     .filter(([name]) => name !== 'None')
     .sort((a, b) => b[1] - a[1])
     .slice(0, 8)
@@ -64,18 +82,19 @@ export default function Dashboard({ summary, jobs, onInspect, view, onViewChange
     return `${STATUS_COLORS[status.name] ?? '#6d8ebd'} ${start}deg ${angle}deg`
   }).join(', ')})`
   const largestFailure = Math.max(1, ...failures.map((failure) => failure.value))
-  const plannedJobs = summary.statusCounts.PLANNED ?? 0
-  const clean = summary.statusCounts.PASSED ?? 0
-  const convertedOutputs = clean + (summary.statusCounts.PASSED_WITH_REVIEW ?? 0) + (summary.statusCounts.FAILED_VALIDATION ?? 0)
+  const plannedJobs = metrics.statusCounts.PLANNED ?? 0
+  const clean = metrics.statusCounts.PASSED ?? 0
 
   return (
     <Stack spacing={2.5}>
-      <Box>
+      <Stack direction={{ xs: 'column', sm: 'row' }} alignItems={{ sm: 'center' }} justifyContent="space-between" gap={1.5}>
         <Typography variant="h4">Migration progress</Typography>
-        <Typography color="text.secondary">
-          A human-readable view of the latest master register and its audit evidence.
-        </Typography>
-      </Box>
+        <TextField select size="small" label="Source year" value={year}
+          onChange={(event) => setYear(event.target.value)} sx={{ minWidth: 150 }}>
+          <MenuItem value="all">All years</MenuItem>
+          {availableYears.map((option) => <MenuItem key={option} value={option}>{option}</MenuItem>)}
+        </TextField>
+      </Stack>
 
       {plannedJobs > 0 && (
         <Alert severity="warning">
@@ -85,19 +104,36 @@ export default function Dashboard({ summary, jobs, onInspect, view, onViewChange
 
       <Tabs value={view} onChange={(_event, value: 'overview' | 'files') => onViewChange(value)} className="dashboard-tabs">
         <Tab value="overview" label="Progress overview" />
-        <Tab value="files" label={`File register · ${jobs.length}`} />
+        <Tab value="files" label={`File register · ${yearJobs.length}`} />
       </Tabs>
 
-      {view === 'overview' && <>
+      {showStaged && (
+        <Alert severity="info" action={<Button size="small" component="a" download
+          href={api[dataset].stagedReviewXlsxUrl}>Download review workbook</Button>}>
+          <strong>2021 LaserScan review</strong>
+          <Typography variant="body2">
+            {staged.rows.toLocaleString()} candidate rows from {staged.sourceFile} are staged for mapping review.
+            Open the Excel workbook to see the matched source rows and measurements.
+          </Typography>
+        </Alert>
+      )}
+
+      {view === 'overview' && yearJobs.length === 0 && (
+        <Alert severity="info">
+          {showStaged ? 'This year has a staged review workbook and no migrated outputs.'
+            : year === 'all' ? 'No migration records are available.' : `No migration records for ${year}.`}
+        </Alert>
+      )}
+      {view === 'overview' && yearJobs.length > 0 && <>
       <Grid container spacing={2}>
         <Grid size={{ xs: 12, sm: 6, lg: 3 }}>
-          <MetricCard label="Converted outputs" value={convertedOutputs} note={`${summary.migrationJobs} eligible jobs | ${clean} with no findings`} />
+          <MetricCard label="Converted outputs" value={metrics.convertedOutputs} note={`${metrics.migrationJobs} eligible jobs | ${clean} with no findings`} />
         </Grid>
         <Grid size={{ xs: 12, sm: 6, lg: 3 }}>
-          <MetricCard label="Rows migrated" value={summary.outputRows.toLocaleString()} note={`${summary.sourceRows.toLocaleString()} accepted source rows`} />
+          <MetricCard label="Rows migrated" value={metrics.outputRows.toLocaleString()} note={`${metrics.sourceRows.toLocaleString()} accepted source rows`} />
         </Grid>
         <Grid size={{ xs: 12, sm: 6, lg: 3 }}>
-          <MetricCard label="Technical failures" value={summary.technicalFailures} note="Execution failures, not data-quality findings" />
+          <MetricCard label="Technical failures" value={metrics.technicalFailures} note="Excel, extraction and audit failures" />
         </Grid>
         <Grid size={{ xs: 12, sm: 6, lg: 3 }}>
           <MetricCard label="Register updated" value={new Date(summary.generatedAt).toLocaleTimeString()} note="Refreshes as the notebook checkpoints" />
@@ -113,12 +149,12 @@ export default function Dashboard({ summary, jobs, onInspect, view, onViewChange
                   <Typography variant="h6">Output and validation status</Typography>
                   <Typography color="text.secondary" variant="body2">Review and validation findings still have converted workbooks. Technical failures are separate.</Typography>
                 </Box>
-                <Chip size="small" label={`${summary.completedJobs}/${summary.totalJobs}`} />
+                <Chip size="small" label={`${metrics.completedJobs}/${metrics.totalJobs}`} />
               </Stack>
               <Box className="donut-wrap">
                 <Box className="donut-chart" sx={{ background: donutGradient }}>
                   <Box className="donut-centre" sx={{ backgroundColor: 'background.paper' }}>
-                    <Typography variant="h4" fontWeight={800}>{summary.completedJobs}</Typography>
+                    <Typography variant="h4" fontWeight={800}>{metrics.completedJobs}</Typography>
                     <Typography variant="caption" color="text.secondary">completed</Typography>
                   </Box>
                 </Box>
@@ -158,7 +194,7 @@ export default function Dashboard({ summary, jobs, onInspect, view, onViewChange
       </Grid>
 
       </>}
-      {view === 'files' && <FileRegister jobs={jobs} onInspect={onInspect} />}
+      {view === 'files' && <FileRegister key={year} dataset={dataset} jobs={yearJobs} onInspect={onInspect} />}
     </Stack>
   )
 }

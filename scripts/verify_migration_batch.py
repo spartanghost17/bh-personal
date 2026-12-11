@@ -3,7 +3,7 @@
 Run from the repository root:
     .venv/Scripts/python.exe scripts/verify_migration_batch.py
 
-The report is written to discovery_output/optimized_migration/verification_summary.json.
+The report is written next to the selected master register.
 Template Check and performance failures remain separate business findings.
 """
 
@@ -20,13 +20,16 @@ from openpyxl.utils import get_column_letter
 
 
 root = Path.cwd()
-output = Path(sys.argv[1]) if len(sys.argv) > 1 else root / "discovery_output/optimized_migration"
+default_output = root / "discovery_output/non-laserscan"
+if not (default_output / "migration_master_register.xlsx").is_file():
+    default_output = root / "discovery_output/optimized_migration"
+output = Path(sys.argv[1]) if len(sys.argv) > 1 else default_output
 register_path = output / "migration_master_register.xlsx"
 register = load_workbook(register_path, read_only=True, data_only=True)
 try:
     rows = register["Contract Register"].iter_rows(values_only=True)
-    headings = {name: index for index, name in enumerate(next(rows)) if name}
-    jobs = [{name: row[index] for name, index in headings.items()} for row in rows]
+    headings = next(rows)
+    jobs = [{name: value for name, value in zip(headings, row) if name} for row in rows]
 finally:
     register.close()
 sample_limit = int(os.environ.get("DIGDB_AUDIT_SAMPLE", "0"))
@@ -39,12 +42,12 @@ if source_filter:
 
 expected_sources = {
     str(path.resolve()).casefold()
-    for year in (2023, 2024, 2025)
+    for year in (range(2021, 2026) if output.name == "non-laserscan" else (2023, 2024, 2025))
     for path in (root / "data" / str(year)).rglob("*")
-    if path.is_file() and path.suffix.casefold() in {".xlsx", ".xlsm", ".xlsb"}
+    if path.is_file() and path.suffix.casefold() in {".xlsx", ".xlsm"}
     and not path.name.startswith("~$")
-    and not any(part.casefold().replace("-", "").replace(" ", "").startswith("laserscan")
-                for part in path.parts)
+    and any(part.casefold().replace("-", "").replace(" ", "") == "nonlaserscan"
+            for part in path.relative_to(root / "data").parts[:-1])
 }
 actual_sources = {str(Path(job["source_workbook"]).resolve()).casefold()
                   for job in jobs if job.get("source_workbook")}

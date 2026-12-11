@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Alert,
   Box,
@@ -10,6 +10,7 @@ import {
   FormControl,
   InputLabel,
   MenuItem,
+  Pagination,
   Paper,
   Select,
   Skeleton,
@@ -23,7 +24,7 @@ import ArrowForwardIcon from '@mui/icons-material/ArrowForward'
 import CenterFocusStrongIcon from '@mui/icons-material/CenterFocusStrong'
 import ErrorOutlineIcon from '@mui/icons-material/ErrorOutline'
 import { api } from '../api'
-import type { CellRef, GridData, Issue, Job, JobDetail, Mapping, PerformanceEvidence } from '../types'
+import type { CellRef, Dataset, GridData, Issue, Job, JobDetail, Mapping, PerformanceEvidence, RowTrace } from '../types'
 import LineageGrid from './LineageGrid'
 
 interface WindowState {
@@ -32,6 +33,7 @@ interface WindowState {
 }
 
 const DEFAULT_WINDOW: WindowState = { rowStart: 1, columnStart: 1 }
+const ISSUE_PAGE_SIZE = 50
 
 function numberToColumn(value: number) {
   let number = value
@@ -116,8 +118,8 @@ const PERFORMANCE_HELP: Record<string, string> = {
   pod: 'Was the feature detectable using the reassessed NDE depth and applicable specification threshold?',
   poi_i: 'Do the initial NDE and ILI feature classification and ID/OD location agree?',
   poi: 'Do the NDE and reassessed ILI feature classification and ID/OD location agree?',
-  pos_i: 'Is the initial depth within the selected 80% sizing tolerance?',
-  pos: 'Is the reassessed depth within the selected 80% sizing tolerance?',
+  pos_i: 'Is the initial depth within the selected sizing tolerance?',
+  pos: 'Is the reassessed depth within the selected sizing tolerance?',
 }
 
 const PERFORMANCE_RULES: Record<string, string> = {
@@ -125,8 +127,8 @@ const PERFORMANCE_RULES: Record<string, string> = {
   pod: 'Reassessed POD uses the reassessed NDE peak depth together with the NDE POF category, peak dimensions, pipeline diameter, and specification type to select the applicable detection threshold.',
   poi_i: 'Initial POI compares the NDE feature type, association and ID/OD location with the initial ILI feature type, association and ID/OD location.',
   poi: 'Reassessed POI compares the NDE feature type, association and ID/OD location with the reassessed ILI feature type, association and ID/OD location.',
-  pos_i: 'Initial POS compares initial NDE depth with initial ILI depth using the selected specification type and manual/auto sizing mode. The accepted sizing certainty is 80%.',
-  pos: 'Reassessed POS compares reassessed NDE depth with final ILI depth using the selected specification type and manual/auto sizing mode. The accepted sizing certainty is 80%.',
+  pos_i: 'Initial POS compares initial NDE depth with initial ILI depth using the selected specification type, sizing mode and certainty.',
+  pos: 'Reassessed POS compares reassessed NDE depth with final ILI depth using the selected specification type, sizing mode and certainty.',
 }
 
 const REVIEW_RELATED_COLUMNS: Record<string, number[]> = {
@@ -221,9 +223,22 @@ function columnToNumber(value: string) {
   return [...value.toUpperCase()].reduce((total, character) => total * 26 + character.charCodeAt(0) - 64, 0)
 }
 
+function performanceReason(evidence: PerformanceEvidence) {
+  const reason = evidence.reason?.trim() ?? ''
+  const field = evidence.field?.split('_')[0]
+  const reasons = reason.split('; ').filter(Boolean)
+  const relevant = reasons.filter((part) => {
+    if (part.startsWith('POS ')) return field === 'pos'
+    if (part.startsWith('ID/OD ')) return field === 'poi'
+    if (part.startsWith('POD ')) return field !== 'poi' || evidence.below_spec == null
+    return true
+  })
+  return relevant.join('; ') || reason
+}
+
 function performanceRelatedColumns(evidence?: PerformanceEvidence) {
   if (!evidence?.field) return []
-  const reason = evidence.reason ?? ''
+  const reason = performanceReason(evidence)
   const prerequisiteColumns: Record<string, number[]> = {
     pod_i: [30, 35, 36, 37, 10, 52],
     pod: [31, 35, 36, 37, 10, 52],
@@ -237,7 +252,7 @@ function performanceRelatedColumns(evidence?: PerformanceEvidence) {
     columns.add(28)
     columns.add(evidence.field.endsWith('_i') ? 51 : 70)
   }
-  for (const token of reason.match(/\b(?:AD|AE|AI|AJ|AK|AZ|BR|CB|CC|CD|CF|H|J)\b/g) ?? []) {
+  for (const token of reason.match(/\b(?:R|AO|AB|AY|AD|AE|AI|AJ|AK|AZ|BR|CB|CC|CD|CF|H|J|Z)\b/g) ?? []) {
     columns.add(columnToNumber(token))
   }
   const selected = reason.match(/result ([A-Z]{1,2}) missing/)
@@ -246,8 +261,11 @@ function performanceRelatedColumns(evidence?: PerformanceEvidence) {
 }
 
 function issueButtonLabel(issue: Issue) {
-  const evidence = issue.performance_evidence
-  if (evidence?.field) return `${PERFORMANCE_LABELS[evidence.field] ?? evidence.field.toUpperCase()} · row ${issue.target_row}`
+  const performanceFields = ['pod_i', 'poi_i', 'pos_i', 'pod', 'poi', 'pos']
+  const performanceField = issue.performance_evidence?.field ?? (issue.issue_code === 'PERFORMANCE_OUTPUT_INCOMPLETE'
+    ? performanceFields[Number(issue.target_col) - 90]
+    : undefined)
+  if (performanceField) return `${PERFORMANCE_LABELS[performanceField]} · row ${issue.target_row}`
   if (issue.target_row) {
     const field = issue.target_header || (issue.target_col ? numberToColumn(Number(issue.target_col)) : 'row')
     return `${field} · row ${issue.target_row}`
@@ -256,12 +274,14 @@ function issueButtonLabel(issue: Issue) {
 }
 
 interface CompareViewProps {
+  dataset: Dataset
   job: Job
   onBack: () => void
   darkMode: boolean
 }
 
-export default function CompareView({ job, onBack, darkMode }: CompareViewProps) {
+export default function CompareView({ dataset, job, onBack, darkMode }: CompareViewProps) {
+  const scopedApi = api[dataset]
   const [detail, setDetail] = useState<JobDetail>()
   const [error, setError] = useState('')
   const [sourceSheet, setSourceSheet] = useState('')
@@ -276,6 +296,11 @@ export default function CompareView({ job, onBack, darkMode }: CompareViewProps)
   const [linkedCell, setLinkedCell] = useState<CellRef>()
   const [activeMapping, setActiveMapping] = useState<Mapping>()
   const [activeIssue, setActiveIssue] = useState<Issue>()
+  const [issuePages, setIssuePages] = useState<Record<string, number>>({})
+  const [traceLoading, setTraceLoading] = useState(false)
+  const [activeTrace, setActiveTrace] = useState<RowTrace>()
+  const traceRequest = useRef<AbortController>(undefined)
+  const traceCache = useRef(new Map<number, RowTrace>())
 
   useEffect(() => {
     setDetail(undefined)
@@ -284,44 +309,61 @@ export default function CompareView({ job, onBack, darkMode }: CompareViewProps)
     setLinkedCell(undefined)
     setActiveMapping(undefined)
     setActiveIssue(undefined)
-    api.job(job.job_id)
+    setIssuePages({})
+    setSourceWindow(DEFAULT_WINDOW)
+    setTargetWindow(DEFAULT_WINDOW)
+    setSourceGrid(undefined)
+    setTargetGrid(undefined)
+    const listing = job.source_worksheets ?? ''
+    const laserListing = job.migration_route === 'LASERSCAN_TEMPLATE_COPY' && job.output_exists
+      && ['source data individual box', 'digcom listing', 'digcom output'].includes(listing.toLowerCase())
+    setSourceSheet(laserListing ? listing : '')
+    setTargetSheet(laserListing ? 'Excavation Correlation' : '')
+    const request = new AbortController()
+    scopedApi.job(job.job_id, request.signal)
       .then((payload) => {
+        if (request.signal.aborted) return
         setDetail(payload)
-        const source = payload.sourceSheets.includes('Excavation Correlation')
-          ? 'Excavation Correlation'
-          : payload.sourceSheets[0] ?? ''
+        const lineageSheet = String(payload.rowLineage[0]?.source_sheet ?? '')
+        const source = payload.sourceSheets.includes(lineageSheet)
+          ? lineageSheet
+          : payload.sourceSheets.includes('Excavation Correlation')
+            ? 'Excavation Correlation'
+            : payload.sourceSheets[0] ?? ''
         const target = payload.targetSheets.includes('Excavation Correlation')
           ? 'Excavation Correlation'
           : payload.targetSheets[0] ?? ''
-        setSourceSheet(source)
-        setTargetSheet(target)
-        setSourceWindow(DEFAULT_WINDOW)
-        setTargetWindow(DEFAULT_WINDOW)
+        setSourceSheet((current) => payload.sourceSheets.includes(current) ? current : source)
+        setTargetSheet((current) => payload.targetSheets.includes(current) ? current : target)
       })
-      .catch((reason: Error) => setError(reason.message))
-  }, [job.job_id])
+      .catch((reason: Error) => { if (!request.signal.aborted) setError(reason.message) })
+    return () => {
+      request.abort()
+      traceRequest.current?.abort()
+    }
+  }, [scopedApi, job.job_id, job.migration_route, job.output_exists, job.source_worksheets])
 
   useEffect(() => {
     if (!sourceSheet) return
-    let cancelled = false
+    const request = new AbortController()
     setLoadingSource(true)
-    api.grid(job.job_id, 'source', sourceSheet, sourceWindow.rowStart, sourceWindow.rowStart + 89, 1, 120)
-      .then((payload) => { if (!cancelled) setSourceGrid(payload) })
-      .catch((reason: Error) => { if (!cancelled) setError(reason.message) })
-      .finally(() => { if (!cancelled) setLoadingSource(false) })
-    return () => { cancelled = true }
-  }, [job.job_id, sourceSheet, sourceWindow])
+    scopedApi.grid(job.job_id, 'source', sourceSheet, sourceWindow.rowStart, sourceWindow.rowStart + 89, 1, 120, request.signal)
+      .then((payload) => { if (!request.signal.aborted) setSourceGrid(payload) })
+      .catch((reason: Error) => { if (!request.signal.aborted) setError(reason.message) })
+      .finally(() => { if (!request.signal.aborted) setLoadingSource(false) })
+    return () => request.abort()
+  }, [scopedApi, job.job_id, sourceSheet, sourceWindow.rowStart])
 
   useEffect(() => {
     if (!targetSheet) return
-    let cancelled = false
+    const request = new AbortController()
     setLoadingTarget(true)
-    api.grid(job.job_id, 'target', targetSheet, targetWindow.rowStart, targetWindow.rowStart + 89, 1, 120)
-      .then((payload) => { if (!cancelled) setTargetGrid(payload) })
-      .catch((reason: Error) => { if (!cancelled) setError(reason.message) })
-      .finally(() => { if (!cancelled) setLoadingTarget(false) })
-    return () => { cancelled = true }
-  }, [job.job_id, targetSheet, targetWindow])
+    scopedApi.grid(job.job_id, 'target', targetSheet, targetWindow.rowStart, targetWindow.rowStart + 89, 1, 120, request.signal)
+      .then((payload) => { if (!request.signal.aborted) setTargetGrid(payload) })
+      .catch((reason: Error) => { if (!request.signal.aborted) setError(reason.message) })
+      .finally(() => { if (!request.signal.aborted) setLoadingTarget(false) })
+    return () => request.abort()
+  }, [scopedApi, job.job_id, targetSheet, targetWindow.rowStart])
 
   const revealCell = useCallback((cell: CellRef) => {
     const next = { rowStart: Math.max(1, cell.row - 16), columnStart: Math.max(1, cell.column - 3) }
@@ -347,8 +389,64 @@ export default function CompareView({ job, onBack, darkMode }: CompareViewProps)
     if (linked) revealCell(linked)
   }, [revealCell, targetSheet])
 
-  const handleCellClick = (cell: CellRef) => {
+  async function showTrace(row: number | undefined, show: (trace: RowTrace) => void) {
     if (!detail) return
+    traceRequest.current?.abort()
+    setTraceLoading(false)
+    if (!detail.rowTraceAvailable || !row || row < 6 || row >= 6 + (job.output_rows ?? 0)) {
+      setActiveTrace(undefined)
+      show(detail)
+      return
+    }
+    const cached = traceCache.current.get(row)
+    if (cached) {
+      setActiveTrace(cached)
+      show(cached)
+      return
+    }
+    const request = new AbortController()
+    traceRequest.current = request
+    setTraceLoading(true)
+    setActiveTrace(undefined)
+    setActiveMapping(undefined)
+    setActiveIssue(undefined)
+    setLinkedCell(undefined)
+    try {
+      const trace = await scopedApi.trace(job.job_id, row, request.signal)
+      if (request.signal.aborted) return
+      if (traceCache.current.size >= 30) {
+        const oldest = traceCache.current.keys().next().value
+        if (oldest !== undefined) traceCache.current.delete(oldest)
+      }
+      traceCache.current.set(row, trace)
+      setActiveTrace(trace)
+      show(trace)
+    } catch (reason) {
+      if (!request.signal.aborted) setError(`Could not read row ${row} evidence. ${String(reason)}`)
+    } finally {
+      if (!request.signal.aborted) setTraceLoading(false)
+    }
+  }
+
+  function handleCellClick(cell: CellRef) {
+    if (!detail) return
+    const targetRow = cell.side === 'target' && cell.sheet === 'Excavation Correlation'
+      ? cell.row
+      : cell.side === 'source'
+        ? Number(detail.rowLineage.find((item) => item.source_sheet === cell.sheet && Number(item.source_row) === cell.row)?.target_row)
+        : undefined
+    setSelectedCell(cell)
+    void showTrace(targetRow, (trace) => inspectCell(cell, trace))
+  }
+
+  function inspectCell(cell: CellRef, trace: RowTrace) {
+    if (!detail) return
+    if (cell.side === 'target' && cell.sheet !== 'Excavation Correlation') {
+      setActiveIssue(undefined)
+      setActiveMapping(undefined)
+      setLinkedCell(undefined)
+      return
+    }
     const directIssue = cell.side === 'target'
       ? detail.issues.find((item) => cellMatch(cell, item.target_row, item.target_col))
       : undefined
@@ -362,12 +460,12 @@ export default function CompareView({ job, onBack, darkMode }: CompareViewProps)
       : undefined
     const issue = directIssue ?? relatedRcaIssue
     if (issue) {
-      handleIssue(issue)
+      inspectIssue(issue, trace)
       return
     }
     const mapping = cell.side === 'target'
-      ? detail.mappings.find((item) => cellMatch(cell, item.targetRow, item.targetColumn))
-      : detail.mappings.find((item) => cellMatch(cell, item.sourceRow, item.sourceColumn, item.sourceSheet))
+      ? trace.mappings.find((item) => cellMatch(cell, item.targetRow, item.targetColumn))
+      : trace.mappings.find((item) => cellMatch(cell, item.sourceRow, item.sourceColumn, item.sourceSheet))
     setSelectedCell(cell)
     setActiveIssue(undefined)
     if (!mapping) {
@@ -388,17 +486,25 @@ export default function CompareView({ job, onBack, darkMode }: CompareViewProps)
   }
 
   function handleIssue(issue: Issue) {
+    void showTrace(Number(issue.target_row), (trace) => inspectIssue(issue, trace))
+  }
+
+  function inspectIssue(issue: Issue, trace: RowTrace) {
     if (!detail) return
+    const evidence = issue.performance_evidence ?? trace.performanceEvidence.find((item) =>
+      Number(item.target_excel_row) === Number(issue.target_row) && Number(item.target_col) === Number(issue.target_col),
+    )
+    if (evidence) issue = { ...issue, performance_evidence: evidence, reason: performanceReason(evidence) || issue.reason }
     setActiveIssue(issue)
     if (issue.performance_evidence && issue.target_row && issue.target_col) {
       const target = {
         side: 'target' as const,
-        sheet: targetSheet,
+        sheet: 'Excavation Correlation',
         row: Number(issue.target_row),
         column: Number(issue.target_col),
       }
       const relatedColumns = performanceRelatedColumns(issue.performance_evidence)
-      const prerequisites = detail.mappings.filter((item) =>
+      const prerequisites = trace.mappings.filter((item) =>
         Number(item.targetRow) === Number(issue.target_row)
         && relatedColumns.includes(Number(item.targetColumn))
         && item.sourceColumn,
@@ -425,11 +531,11 @@ export default function CompareView({ job, onBack, darkMode }: CompareViewProps)
         }
       : undefined
     let mapping = issue.target_row
-      ? detail.mappings.find((item) => Number(item.targetRow) === Number(issue.target_row) && (!issue.target_col || Number(item.targetColumn) === Number(issue.target_col)))
+      ? trace.mappings.find((item) => Number(item.targetRow) === Number(issue.target_row) && Number(item.targetColumn) === Number(issue.target_col))
       : undefined
     const mappingSource = mapping && (explicitSource ?? mappingSourceCell(mapping))
     if (mapping && mappingSource) {
-      const target = mappingTargetCell(mapping, targetSheet)
+      const target = mappingTargetCell(mapping, 'Excavation Correlation')
       const source = mappingSource
       setActiveMapping(mapping)
       setSelectedCell(target ?? source)
@@ -444,14 +550,14 @@ export default function CompareView({ job, onBack, darkMode }: CompareViewProps)
         ? REVIEW_RELATED_COLUMNS[issue.issue_code] ?? []
         : []
     const relatedMapping = issue.target_row
-      ? detail.mappings.find((item) =>
+      ? trace.mappings.find((item) =>
           Number(item.targetRow) === Number(issue.target_row)
           && relatedColumns.includes(Number(item.targetColumn))
           && item.sourceColumn,
         )
       : undefined
     if (issue.target_row && relatedMapping) {
-      const target = { side: 'target' as const, sheet: targetSheet, row: Number(issue.target_row), column: Number(issue.target_col || 1) }
+      const target = { side: 'target' as const, sheet: 'Excavation Correlation', row: Number(issue.target_row), column: Number(issue.target_col || 1) }
       const source = mappingSourceCell(relatedMapping)
       setSelectedCell(target)
       setLinkedCell(source)
@@ -461,7 +567,7 @@ export default function CompareView({ job, onBack, darkMode }: CompareViewProps)
       return
     }
     if (issue.target_row) {
-      const cell = { side: 'target' as const, sheet: targetSheet, row: Number(issue.target_row), column: Number(issue.target_col || 1) }
+      const cell = { side: 'target' as const, sheet: 'Excavation Correlation', row: Number(issue.target_row), column: Number(issue.target_col || 1) }
       setSelectedCell(cell)
       setLinkedCell(explicitSource)
       setActiveMapping(undefined)
@@ -479,13 +585,15 @@ export default function CompareView({ job, onBack, darkMode }: CompareViewProps)
     const missing: CellRef[] = []
     const review: CellRef[] = []
     if (!detail) return { missing, review }
+    const byTarget = new Map(detail.mappings.map((mapping) => [`${mapping.targetRow}:${mapping.targetColumn}`, mapping]))
+    const bySource = new Map<string, Mapping>()
+    for (const mapping of detail.mappings) {
+      if (mapping.sourceColumn) bySource.set(`${mapping.sourceSheet}:${mapping.sourceRow}`, mapping)
+    }
     for (const issue of detail.issues) {
-      if (issue.target_row && issue.target_col && targetSheet) {
+      if (issue.target_row && issue.target_col && targetSheet === 'Excavation Correlation') {
         const cell = { side: 'target' as const, sheet: targetSheet, row: Number(issue.target_row), column: Number(issue.target_col) }
-        const mapping = detail.mappings.find((item) =>
-          Number(item.targetRow) === Number(issue.target_row)
-          && Number(item.targetColumn) === Number(issue.target_col),
-        )
+        const mapping = byTarget.get(`${issue.target_row}:${issue.target_col}`)
         const savedValue = issue.performance_evidence?.value
           ?? mapping?.persistedValue
           ?? mapping?.expectedValue
@@ -495,7 +603,7 @@ export default function CompareView({ job, onBack, darkMode }: CompareViewProps)
         continue
       }
       if (issue.source_row && issue.source_sheet) {
-        const mapping = detail.mappings.find((item) => Number(item.sourceRow) === Number(issue.source_row) && item.sourceSheet === issue.source_sheet && item.sourceColumn)
+        const mapping = bySource.get(`${issue.source_sheet}:${issue.source_row}`)
         const cell = mapping && mappingSourceCell(mapping)
         if (cell) missing.push(cell)
       }
@@ -515,7 +623,7 @@ export default function CompareView({ job, onBack, darkMode }: CompareViewProps)
 
     for (const column of columns) {
       if (column === Number(activeIssue.target_col)) continue
-      const mapping = detail.mappings.find((item) =>
+      const mapping = (activeTrace?.mappings ?? detail.mappings).find((item) =>
         Number(item.targetRow) === Number(activeIssue.target_row)
         && Number(item.targetColumn) === column,
       )
@@ -537,26 +645,28 @@ export default function CompareView({ job, onBack, darkMode }: CompareViewProps)
       }
     }
     return { provided, missing }
-  }, [activeIssue, detail, targetSheet])
+  }, [activeIssue, activeTrace, detail, targetSheet])
 
   const issueGroups = useMemo(() => {
     const grouped = new Map<string, Issue[]>()
     for (const issue of detail?.issues ?? []) {
       const key = issue.issue_code ?? 'REVIEW_REQUIRED'
-      grouped.set(key, [...(grouped.get(key) ?? []), issue])
+      const group = grouped.get(key)
+      if (group) group.push(issue)
+      else grouped.set(key, [issue])
     }
     return [...grouped.entries()].sort((a, b) => b[1].length - a[1].length)
   }, [detail])
 
   const sourceColumnHeaders = useMemo(() => {
-    const headers: Record<number, string> = {}
-    for (const mapping of detail?.mappings ?? []) {
+    const headers: Record<number, string> = sourceSheet === job.source_worksheets ? { ...detail?.sourceColumnHeaders } : {}
+    for (const mapping of activeTrace?.mappings ?? detail?.mappings ?? []) {
       if (mapping.sourceSheet === sourceSheet && mapping.sourceColumn && mapping.sourceHeader) {
         headers[Number(mapping.sourceColumn)] = mapping.sourceHeader
       }
     }
     return headers
-  }, [detail, sourceSheet])
+  }, [activeTrace, detail, job.source_worksheets, sourceSheet])
 
   const targetColumnHeaders = useMemo(() => {
     const headers: Record<number, string> = {}
@@ -579,7 +689,7 @@ export default function CompareView({ job, onBack, darkMode }: CompareViewProps)
     ? visibleSourceRow[numberToColumn(inspectorSourceCell.column)]
     : undefined
 
-  if (!detail && !error) {
+  if (!detail && !error && (!sourceSheet || !targetSheet)) {
     return <Stack spacing={2}><Skeleton height={55} /><Skeleton variant="rounded" height={650} /></Stack>
   }
 
@@ -596,8 +706,12 @@ export default function CompareView({ job, onBack, darkMode }: CompareViewProps)
         </Stack>
         <Stack direction="row" gap={1} flexWrap="wrap">
           <Chip label={job.status?.replaceAll('_', ' ') ?? 'RUNNING'} color={job.status?.startsWith('FAILED') ? 'error' : 'default'} />
-          <Chip label={`${detail?.mappings.length ?? 0} mapped cells`} variant="outlined" />
-          <Chip label={`${detail?.issues.length ?? 0} findings`} variant="outlined" />
+          {detail && <Chip label={detail.rowTraceAvailable ? `${detail.rowLineage.length.toLocaleString()} traced rows` : `${detail.mappings.length} mapped cells`} variant="outlined" />}
+          {detail && <Chip label={`${detail.issues.length} findings`} variant="outlined" />}
+          {detail?.performanceCertainty != null && (
+            <Chip label={`Saved POS certainty · ${Math.round(detail.performanceCertainty * 100)}%`}
+              color={detail.performanceCertainty === 0.9 ? 'warning' : 'default'} variant="outlined" />
+          )}
         </Stack>
       </Stack>
 
@@ -623,14 +737,16 @@ export default function CompareView({ job, onBack, darkMode }: CompareViewProps)
       </Paper>
 
       {error && <Alert severity="error" onClose={() => setError('')}>{error}</Alert>}
-      {!job.output_exists && <Alert severity="warning">This job has no migrated workbook yet. Source evidence and register diagnostics remain available.</Alert>}
+      {!job.output_exists && <Alert severity="warning">
+        {detail?.sourceNotes?.length ? detail.sourceNotes.join(' ') : job.error || job.failure_code?.replaceAll('_', ' ') || 'This job has no migrated workbook.'}
+      </Alert>}
 
       <Box className="compare-layout">
         <Box className="compare-main">
           <Stack direction={{ xs: 'column', xl: 'row' }} gap={1} mb={1}>
             <WindowControls
               label="Original workbook"
-              sheets={detail?.sourceSheets ?? []}
+              sheets={detail?.sourceSheets ?? (sourceSheet ? [sourceSheet] : [])}
               sheet={sourceSheet}
               setSheet={setSourceSheet}
               window={sourceWindow}
@@ -640,7 +756,7 @@ export default function CompareView({ job, onBack, darkMode }: CompareViewProps)
             />
             <WindowControls
               label="Migrated workbook"
-              sheets={detail?.targetSheets ?? []}
+              sheets={detail?.targetSheets ?? (targetSheet ? [targetSheet] : [])}
               sheet={targetSheet}
               setSheet={setTargetSheet}
               window={targetWindow}
@@ -710,8 +826,10 @@ export default function CompareView({ job, onBack, darkMode }: CompareViewProps)
             />
           </Box>
 
-          {activeIssue ? (
-            <IssueInspector issue={activeIssue} mapping={activeMapping} mappings={detail?.mappings ?? []} sourceCell={inspectorSourceCell} targetCell={inspectorTargetCell} currentSourceLoaded={currentSourceLoaded} currentSourceValue={currentSourceValue} />
+          {traceLoading ? (
+            <Alert severity="info" role="status">Reading evidence for the selected row…</Alert>
+          ) : activeIssue ? (
+            <IssueInspector issue={activeIssue} mapping={activeMapping} mappings={activeTrace?.mappings ?? detail?.mappings ?? []} sourceCell={inspectorSourceCell} targetCell={inspectorTargetCell} currentSourceLoaded={currentSourceLoaded} currentSourceValue={currentSourceValue} />
           ) : (
             <MappingInspector mapping={activeMapping} sourceCell={activeMapping && mappingSourceCell(activeMapping)} targetCell={activeMapping && mappingTargetCell(activeMapping, targetSheet)} currentSourceLoaded={currentSourceLoaded} currentSourceValue={currentSourceValue} />
           )}
@@ -725,28 +843,49 @@ export default function CompareView({ job, onBack, darkMode }: CompareViewProps)
           <Typography color="text.secondary" variant="body2" mb={1.5}>
             Select a cause, then a row. The related source and migrated cells will move into view.
           </Typography>
-          {issueGroups.length === 0 && <Alert severity="success">No audit findings for this contract.</Alert>}
+          {detail?.mappingLimitReached && (
+            <Alert severity="info" sx={{ mb: 1 }}>
+              This workbook exceeds the in-app cell trace limit. The audit workbook contains the complete trace.
+            </Alert>
+          )}
+          {!detail && !error && <Typography color="text.secondary" variant="body2">Reading audit findings…</Typography>}
+          {detail && !detail.auditAvailable && <Alert severity="info">No calculation audit is available for this job.</Alert>}
+          {detail?.auditAvailable && issueGroups.length === 0 && <Alert severity="success">No audit findings for this contract.</Alert>}
           <Stack spacing={1} className="issue-list">
-            {issueGroups.map(([code, issues]) => (
-              <Card key={code} variant="outlined" className="issue-card">
-                <CardContent sx={{ p: '12px !important' }}>
-                  <Stack direction="row" justifyContent="space-between" alignItems="center" gap={1}>
-                    <Tooltip title={code}><Typography variant="subtitle2" className="cause-title">{code.replaceAll('_', ' ')}</Typography></Tooltip>
-                    <Chip size="small" label={issues.length} />
-                  </Stack>
-                  <Stack direction="column" gap={0.6} mt={1} className="issue-row-list">
-                    {issues.map((issue, index) => (
-                      <Button key={`${code}-${index}`} size="small" variant={activeIssue === issue ? 'contained' : 'outlined'} onClick={() => handleIssue(issue)} className="issue-row-button">
-                        {issueButtonLabel(issue)}
-                      </Button>
-                    ))}
-                  </Stack>
-                  <Typography variant="caption" color="text.secondary" display="block" mt={1}>
-                    {issues[0]?.reason || 'See the selected row and cell evidence.'}
-                  </Typography>
-                </CardContent>
-              </Card>
-            ))}
+            {issueGroups.map(([code, issues]) => {
+              const page = issuePages[code] ?? 1
+              const first = (page - 1) * ISSUE_PAGE_SIZE
+              return (
+                <Card key={code} variant="outlined" className="issue-card">
+                  <CardContent sx={{ p: '12px !important' }}>
+                    <Stack direction="row" justifyContent="space-between" alignItems="center" gap={1}>
+                      <Tooltip title={code}><Typography variant="subtitle2" className="cause-title">{code.replaceAll('_', ' ')}</Typography></Tooltip>
+                      <Chip size="small" label={issues.length} />
+                    </Stack>
+                    <Stack direction="column" gap={0.6} mt={1} className="issue-row-list">
+                      {issues.slice(first, first + ISSUE_PAGE_SIZE).map((issue, index) => (
+                        <Button key={`${code}-${first + index}`} size="small" variant={activeIssue?.issue_code === issue.issue_code && activeIssue?.target_row === issue.target_row && activeIssue?.target_col === issue.target_col && activeIssue?.source_row === issue.source_row ? 'contained' : 'outlined'} onClick={() => handleIssue(issue)} className="issue-row-button">
+                          {issueButtonLabel(issue)}
+                        </Button>
+                      ))}
+                    </Stack>
+                    {issues.length > ISSUE_PAGE_SIZE && (
+                      <Pagination
+                        aria-label={`${code.replaceAll('_', ' ')} rows`}
+                        size="small"
+                        page={page}
+                        count={Math.ceil(issues.length / ISSUE_PAGE_SIZE)}
+                        onChange={(_event, next) => setIssuePages((pages) => ({ ...pages, [code]: next }))}
+                        sx={{ mt: 1 }}
+                      />
+                    )}
+                    <Typography variant="caption" color="text.secondary" display="block" mt={1}>
+                      {code === 'PERFORMANCE_OUTPUT_INCOMPLETE' ? 'Select an output to see its calculation rule and the missing or invalid inputs.' : issues[0]?.reason || 'See the selected row and cell evidence.'}
+                    </Typography>
+                  </CardContent>
+                </Card>
+              )
+            })}
           </Stack>
         </Paper>
       </Box>
@@ -834,7 +973,7 @@ function IssueInspector({ issue, mapping, mappings, sourceCell, targetCell, curr
               <Typography color="text.secondary" variant="body2">{PERFORMANCE_HELP[evidence.field]}</Typography>
             </Box>
             <Stack direction="row" gap={0.7} flexWrap="wrap" alignContent="flex-start">
-              <Chip size="small" label={`${Math.round((evidence.certainty ?? 0.8) * 100)}% certainty`} />
+              {evidence.certainty != null && <Chip size="small" label={`${Math.round(evidence.certainty * 100)}% certainty`} />}
               {evidence.group && <Chip size="small" label={`Feature: ${evidence.group}`} />}
               {evidence.tech && <Chip size="small" label={`Technology: ${evidence.tech}`} />}
             </Stack>
@@ -844,7 +983,7 @@ function IssueInspector({ issue, mapping, mappings, sourceCell, targetCell, curr
             <Typography variant="body2">{PERFORMANCE_RULES[evidence.field] ?? PERFORMANCE_HELP[evidence.field]}</Typography>
           </Paper>
           <Alert severity="warning" sx={{ my: 1.2 }}>
-            <strong>Why it is blank:</strong> {evidence.reason || 'A required performance input could not be resolved.'}
+            <strong>Why it is blank:</strong> {performanceReason(evidence) || 'A required performance input could not be resolved.'}
           </Alert>
           <Stack direction="row" gap={0.7} flexWrap="wrap" mb={1}>
             {sourceCell && <Chip size="small" color="success" variant="outlined" label={`Original link: ${cellLabel(sourceCell, true)}`} />}
@@ -993,12 +1132,17 @@ function MappingInspector({ mapping, sourceCell, targetCell, currentSourceLoaded
       </Alert>
     )
   }
+  const documentName = mapping.sourceDocument?.split(/[\\/]/).pop()
   return (
     <Card variant="outlined" sx={{ mt: 1 }}>
       <CardContent sx={{ py: '12px !important' }}>
         <Stack direction={{ xs: 'column', lg: 'row' }} gap={1.5} alignItems={{ lg: 'center' }}>
           <Box className="value-block">
-            <Typography variant="caption" color="text.secondary">Original {sourceCell ? cellLabel(sourceCell, true) : 'not supplied'}</Typography>
+            <Typography variant="caption" color="text.secondary" title={mapping.sourceDocument}>
+              {documentName
+                ? [documentName, mapping.sourcePdfPage ? `page ${mapping.sourcePdfPage}` : null].filter(Boolean).join(' · ')
+                : sourceCell ? `Original ${cellLabel(sourceCell, true)}` : 'Original value'}
+            </Typography>
             <Typography variant="body2" fontWeight={700}>{displayValue(mapping.oldValue)}</Typography>
           </Box>
           <ArrowForwardIcon color="action" />

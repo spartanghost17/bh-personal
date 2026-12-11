@@ -28,15 +28,25 @@ export default function LineageGrid({ title, data, loading, selected, linked, is
   const [gridApi, setGridApi] = useState<GridApi>()
   const columnDefs = useMemo<ColDef[]>(() => {
     if (!data) return []
+    const cellsInView = (cells: CellRef[]) => new Set(
+      cells.filter((cell) => cell.side === data.side && cell.sheet === data.sheet
+          && cell.row >= data.rowStart && cell.row <= data.rowEnd)
+        .map((cell) => `${cell.row}:${cell.column}`),
+    )
+    const missingInputs = cellsInView(missingDependencyCells)
+    const issues = cellsInView(issueCells)
+    const reviews = cellsInView(reviewCells)
+    const availableInputs = cellsInView(dependencyCells)
     const cellClass = (params: CellClassParams) => {
       const row = Number(params.data?.__row)
       const column = Number(params.colDef.context?.excelColumn)
+      const key = `${row}:${column}`
       if (matches(selected, data.side, data.sheet, row, column)) return 'cell-selected'
       if (matches(linked, data.side, data.sheet, row, column)) return 'cell-linked'
-      if (missingDependencyCells.some((cell) => matches(cell, data.side, data.sheet, row, column))) return 'cell-missing-dependency'
-      if (issueCells.some((cell) => matches(cell, data.side, data.sheet, row, column))) return 'cell-issue'
-      if (reviewCells.some((cell) => matches(cell, data.side, data.sheet, row, column))) return 'cell-review'
-      if (dependencyCells.some((cell) => matches(cell, data.side, data.sheet, row, column))) return 'cell-dependency'
+      if (missingInputs.has(key)) return 'cell-missing-dependency'
+      if (issues.has(key)) return 'cell-issue'
+      if (reviews.has(key)) return 'cell-review'
+      if (availableInputs.has(key)) return 'cell-dependency'
       return ''
     }
     return [

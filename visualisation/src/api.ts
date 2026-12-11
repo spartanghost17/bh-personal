@@ -1,7 +1,7 @@
-import type { GridData, Job, JobDetail, Summary } from './types'
+import type { Dataset, GridData, Job, JobDetail, RowTrace, Summary } from './types'
 
-async function request<T>(path: string): Promise<T> {
-  const response = await fetch(path)
+async function request<T>(path: string, signal?: AbortSignal): Promise<T> {
+  const response = await fetch(path, { signal })
   const payload = await response.json().catch(() => ({}))
   if (!response.ok) {
     throw new Error(payload.error ?? `Request failed (${response.status})`)
@@ -9,30 +9,44 @@ async function request<T>(path: string): Promise<T> {
   return payload as T
 }
 
+function datasetApi(dataset: Dataset) {
+  const base = `/api/${dataset}`
+  const jobPath = (jobId: string) => `${base}/jobs/${encodeURIComponent(jobId)}`
+  return {
+    bulkFindingsXlsxUrl: `${base}/exports/migration-findings.xlsx`,
+    registerXlsxUrl: `${base}/exports/register.xlsx`,
+    stagedReviewXlsxUrl: `${base}/exports/staged-review.xlsx`,
+    jobAuditXlsxUrl: (jobId: string) => `${jobPath(jobId)}/audit.xlsx`,
+    jobFindingsXlsxUrl: (jobId: string) => `${jobPath(jobId)}/findings.xlsx`,
+    jobFindingsCsvUrl: (jobId: string) => `${jobPath(jobId)}/findings.csv`,
+    summary: () => request<Summary>(`${base}/summary`),
+    jobs: () => request<Job[]>(`${base}/jobs`),
+    job: (jobId: string, signal?: AbortSignal) => request<JobDetail>(`${jobPath(jobId)}?findingsEvidence=1`, signal),
+    trace: (jobId: string, row: number, signal?: AbortSignal) => request<RowTrace>(`${jobPath(jobId)}/trace?row=${row}`, signal),
+    grid: (
+      jobId: string,
+      side: 'source' | 'target',
+      sheet: string,
+      rowStart: number,
+      rowEnd: number,
+      columnStart: number,
+      columnEnd: number,
+      signal?: AbortSignal,
+    ) => {
+      const query = new URLSearchParams({
+        side,
+        sheet,
+        rowStart: String(rowStart),
+        rowEnd: String(rowEnd),
+        columnStart: String(columnStart),
+        columnEnd: String(columnEnd),
+      })
+      return request<GridData>(`${jobPath(jobId)}/grid?${query}`, signal)
+    },
+  }
+}
+
 export const api = {
-  bulkFindingsXlsxUrl: '/api/exports/migration-findings.xlsx',
-  jobFindingsXlsxUrl: (jobId: string) => `/api/jobs/${encodeURIComponent(jobId)}/findings.xlsx`,
-  jobFindingsCsvUrl: (jobId: string) => `/api/jobs/${encodeURIComponent(jobId)}/findings.csv`,
-  summary: () => request<Summary>('/api/summary'),
-  jobs: () => request<Job[]>('/api/jobs'),
-  job: (jobId: string) => request<JobDetail>(`/api/jobs/${encodeURIComponent(jobId)}`),
-  grid: (
-    jobId: string,
-    side: 'source' | 'target',
-    sheet: string,
-    rowStart: number,
-    rowEnd: number,
-    columnStart: number,
-    columnEnd: number,
-  ) => {
-    const query = new URLSearchParams({
-      side,
-      sheet,
-      rowStart: String(rowStart),
-      rowEnd: String(rowEnd),
-      columnStart: String(columnStart),
-      columnEnd: String(columnEnd),
-    })
-    return request<GridData>(`/api/jobs/${encodeURIComponent(jobId)}/grid?${query}`)
-  },
+  'non-laserscan': datasetApi('non-laserscan'),
+  emat: datasetApi('emat'),
 }

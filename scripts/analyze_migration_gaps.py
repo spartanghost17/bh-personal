@@ -22,8 +22,10 @@ from openpyxl.utils import get_column_letter
 
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_REGISTER = ROOT / "discovery_output/optimized_migration/migration_master_register.xlsx"
-DEFAULT_OUTPUT = ROOT / "discovery_output/optimized_migration/migration_gap_analysis.xlsx"
+DEFAULT_REGISTER = ROOT / "discovery_output/non-laserscan/migration_master_register.xlsx"
+if not DEFAULT_REGISTER.is_file():
+    DEFAULT_REGISTER = ROOT / "discovery_output/optimized_migration/migration_master_register.xlsx"
+DEFAULT_OUTPUT = DEFAULT_REGISTER.with_name("migration_gap_analysis.xlsx")
 PERFORMANCE_COLUMNS = {"pod_i": "CL", "poi_i": "CM", "pos_i": "CN",
                        "pod": "CO", "poi": "CP", "pos": "CQ"}
 OPTIONAL_DATE_NOTES = ("no info in oracle", "to be issued", "listing only",

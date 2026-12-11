@@ -1,18 +1,95 @@
 import tempfile
 import unittest
+from unittest.mock import patch
 import csv
 import io
 import json
+import os
 from datetime import datetime
 from pathlib import Path
+from xml.etree import ElementTree
 from zipfile import ZipFile
 
 from openpyxl import Workbook, load_workbook
 
-from backend.server import MigrationRepository, bounded_migration_folder_name, compact_filename, effective_failure_code, latest_complete_register, outcome_category, parse_json_cell, row_dicts, source_identity
+from backend.server import MigrationRepository, bounded_migration_folder_name, compact_filename, effective_failure_code, latest_complete_register, latest_emat_register, outcome_category, parse_json_cell, row_dicts, source_identity
+from backend.audit_reader import open_audit
+from backend.server import laser_audit_row
 
 
 class RepositoryTests(unittest.TestCase):
+    def test_archive_package_keeps_held_source_reason_when_paths_are_long(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source_dir = root / "data" / "2021" / "Non-LaserScan"
+            source_dir.mkdir(parents=True)
+            original = source_dir / ("Long archive copy with a detailed original workbook name " * 2 + ".xlsm")
+            Workbook().save(original)
+            register = root / "archive.xlsx"
+            workbook = Workbook()
+            sheet = workbook.active
+            sheet.title = "Contract Register"
+            sheet.append(["source_workbook", "status", "failure_code", "error"])
+            sheet.append([str(original), "FAILED_VALIDATION", "SOURCE_CONTRACT_FILENAME_CONFLICT",
+                          "Filename PPS differs from the source rows."])
+            workbook.save(register)
+            archive = root / ("older_data_" * 6) / "emma-review"
+            result = MigrationRepository(register).build_emma_review_tree(archive)
+            copied = list(result.rglob("*.xlsm"))
+            self.assertEqual(len(copied), 1)
+            self.assertLessEqual(len(str(copied[0])), 250)
+            self.assertEqual(copied[0].read_bytes(), original.read_bytes())
+            report = load_workbook(result / "DIGDB_migration_handoff.xlsx", read_only=True, data_only=True)
+            try:
+                header, row = list(report["Findings"].values)
+                self.assertEqual(dict(zip(header, row))["Reason"], "Filename PPS differs from the source rows.")
+            finally:
+                report.close()
+
+    def test_laser_trace_and_findings_read_numbered_audit_tabs(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            audit = root / "audit.xlsx"
+            book = Workbook(write_only=True)
+            headers = ["target_row", "target_col", "source_excel_row", "source_column", "old_value"]
+            for start, name in ((2, "Field Comparison"), (50, "Field Comparison 2")):
+                sheet = book.create_sheet(name)
+                sheet.append(headers)
+                for col in range(start, start + (48 if start == 2 else 46)):
+                    sheet.append([6, col, 4, col, f"source {col}"])
+            sheet = book.create_sheet("Validation Failures 2")
+            sheet.append(["issue_code", "target_row", "target_col", "reason"])
+            sheet.append(["PERFORMANCE_OUTPUT_INCOMPLETE", 6, 94, "poi"])
+            sheet = book.create_sheet("Performance Evidence")
+            sheet.append(["target_excel_row", "field", "value", "reason", "inputs"])
+            for field in ("pod_i", "poi_i", "pos_i", "pod", "poi", "pos"):
+                sheet.append([6, field, None, "ID/OD identification input missing", "{'BR': None}"])
+            book.save(audit)
+            with patch("backend.server.AUDIT_ROWS_PER_TAB", 48):
+                audit_book = open_audit(audit)
+                try:
+                    fields = laser_audit_row(audit_book, "Field Comparison", 6, 94, "target_row")
+                finally:
+                    audit_book.close()
+                self.assertEqual([f["target_col"] for f in fields], list(range(2, 96)))
+                register = root / "register.xlsx"
+                book = Workbook()
+                sheet = book.active
+                sheet.title = "Contract Register"
+                sheet.append(["audit_workbook", "status", "migration_route", "output_rows"])
+                sheet.append([str(audit), "FAILED_VALIDATION", "LASERSCAN_TEMPLATE_COPY", 1])
+                book.save(register)
+                repo = MigrationRepository(register)
+                detail = repo.job_detail("0", findings_evidence_only=True)
+                self.assertTrue(detail["rowTraceAvailable"])
+                self.assertEqual(detail["mappings"], [])
+                self.assertEqual(detail["issues"][0]["target_col"], 94)
+                trace = repo.audit_trace("0", 6)
+                self.assertEqual(trace["mappings"][-1]["oldValue"], "source 95")
+                self.assertEqual(trace["performanceEvidence"][4]["inputs"], {"BR": None})
+                self.assertEqual(repo.export_rows_for_job(repo.job("0"))[0]["Reason"],
+                                 "ID/OD identification input missing")
+
     def test_grid_shows_saved_formula_result_used_by_migration(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -26,7 +103,11 @@ class RepositoryTests(unittest.TestCase):
                 for item in original.infolist():
                     content = original.read(item.filename)
                     if item.filename == "xl/worksheets/sheet1.xml":
-                        content = content.replace(b"<f>10*2</f><v />", b"<f>10*2</f><v>20</v>")
+                        worksheet = ElementTree.fromstring(content)
+                        cached_value = worksheet.find(".//{*}c[@r='A1']/{*}v")
+                        self.assertIsNotNone(cached_value)
+                        cached_value.text = "20"
+                        content = ElementTree.tostring(worksheet)
                     updated.writestr(item, content)
             staged.replace(source)
             register = root / "register.xlsx"
@@ -56,6 +137,61 @@ class RepositoryTests(unittest.TestCase):
                 sheet.append([str(source), status])
                 workbook.save(path)
             self.assertEqual(latest_complete_register(root), old)
+
+    def test_emat_picks_the_latest_completed_run_within_its_dataset(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            output = root / "discovery_output"
+            runs = [
+                ("laserscan_migration", "Run finished today", 1),
+                ("laserscan_context_migration", "Run finished today", 2),
+                ("laserscan_new_migration", "Run finished yesterday\nDIGDB run started today", 3),
+                ("laserscan_migration_pilot", "Run finished today", 4),
+                ("optimized_migration", "Run finished today", 5),
+            ]
+            for name, log, modified in runs:
+                run = output / name
+                run.mkdir(parents=True)
+                register = run / "migration_master_register.xlsx"
+                register.touch()
+                os.utime(register, (modified, modified))
+                (run / "migration_errors.txt").write_text(log, encoding="utf-8")
+            expected = output / "laserscan_context_migration/migration_master_register.xlsx"
+            self.assertEqual(latest_emat_register(root), expected)
+
+    def test_combined_emma_package_uses_register_type_and_retains_skipped_source_note(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            origin = root / "data/2023/Non-LaserScan/mixed.xlsm"
+            origin.parent.mkdir(parents=True)
+            Workbook().save(origin)
+            repositories = []
+            for folder_name, contract in (("non-laserscan", "TEST_01A"), ("laserscan", "TEST_01B")):
+                register = root / "discovery_output" / folder_name / "migration_master_register.xlsx"
+                register.parent.mkdir(parents=True)
+                book = Workbook()
+                book.active.title = "Contract Register"
+                book.active.append(["source_workbook", "contract_id", "status", "source_worksheets"])
+                book.active.append([str(origin), contract, "PASSED", ""])
+                if folder_name == "laserscan":
+                    book.active.append([str(origin), "", "SKIPPED_NOT_CORRELATION_SOURCE", "Review mixed data"])
+                book.save(register)
+                register.with_name("migration_errors.txt").write_text("Run finished today", encoding="utf-8")
+                repositories.append(MigrationRepository(register))
+            self.assertEqual(latest_complete_register(root), repositories[0].register_path)
+            self.assertEqual(latest_emat_register(root), repositories[1].register_path)
+            review = repositories[0].build_emma_review_tree(root / "emma-review", emat=repositories[1])
+            for kind, contract in (("non-laserscan", "TEST_01A"), ("laserscan", "TEST_01B")):
+                case = review / kind / "no-findings" / "2023" / "mixed" / contract
+                self.assertTrue((case / "mixed.xlsm").is_file())
+                self.assertTrue((case / f"{contract}_migration_findings.xlsx").is_file())
+            handoff = load_workbook(review / "DIGDB_migration_handoff.xlsx", read_only=True, data_only=True)
+            try:
+                rows = row_dicts(handoff["File Summary"])
+                self.assertEqual([row["Type"] for row in rows], ["Non-LaserScan", "LaserScan", "LaserScan"])
+                self.assertEqual(rows[-1]["Source note"], "Review mixed data")
+            finally:
+                handoff.close()
 
     def test_performance_only_target_cause_is_not_called_consistency_failure(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
@@ -125,6 +261,39 @@ class RepositoryTests(unittest.TestCase):
             self.assertEqual(summary["completedJobs"], 2)
             self.assertEqual(summary["outputRows"], 5)
             self.assertEqual(summary["statusCounts"]["FAILED_VALIDATION"], 1)
+
+    def test_year_summary_counts_saved_outputs_and_shows_staged_review_separately(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            register = root / "migration_master_register.xlsx"
+            review = root / "2021" / "2021 LaserScan review candidates.xlsx"
+            review.parent.mkdir()
+            output = root / "converted.xlsm"
+            Workbook().save(output)
+            book = Workbook()
+            sheet = book.active
+            sheet.title = "Contract Register"
+            sheet.append(["source_workbook", "output_workbook", "status", "source_rows", "output_rows"])
+            sheet.append([str(root / "data/2022/LaserScan/source.xlsx"), str(output), "FAILED_VALIDATION", 2, 2])
+            sheet.append([str(root / "data/2023/LaserScan/held.xlsx"), None, "FAILED_VALIDATION", 0, 0])
+            book.save(register)
+
+            book = Workbook()
+            book.active.title = "Laser-tagged candidates"
+            book.active.append(["Correlation row"])
+            book.active.append([16])
+            source = book.create_sheet("Source and rules")
+            source["B2"] = str(root / "data/2021/Non-LaserScan/mixed.xlsb")
+            book.save(review)
+            repository = MigrationRepository(register)
+
+            summary = repository.summary(include_staged_review=True)
+            self.assertEqual(summary["yearCounts"], {"2022": 1, "2023": 1})
+            self.assertEqual(summary["yearSummaries"]["2022"]["outputRows"], 2)
+            self.assertEqual(summary["yearSummaries"]["2022"]["convertedOutputs"], 1)
+            self.assertEqual(summary["yearSummaries"]["2023"]["convertedOutputs"], 0)
+            self.assertEqual(summary["stagedReview"], {"year": "2021", "rows": 1, "sourceFile": "mixed.xlsb"})
+            self.assertIsNone(repository.summary()["stagedReview"])
 
     def test_job_findings_csv_includes_missing_alias_and_full_name(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

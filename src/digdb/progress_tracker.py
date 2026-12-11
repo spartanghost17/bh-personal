@@ -780,11 +780,15 @@ def build_progress_tracker(register: Path, data_root: Path, output: Path) -> Pat
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--register", type=Path, default=Path("discovery_output/optimized_migration/migration_master_register.xlsx"))
+    register = Path("discovery_output/non-laserscan/migration_master_register.xlsx")
+    if not register.is_file():
+        register = Path("discovery_output/optimized_migration/migration_master_register.xlsx")
+    parser.add_argument("--register", type=Path, default=register)
     parser.add_argument("--data-root", type=Path, default=Path("data"))
-    parser.add_argument("--output", type=Path, default=Path("discovery_output/optimized_migration/john_progress_tracker.xlsx"))
+    parser.add_argument("--output", type=Path)
     args = parser.parse_args()
-    print(build_progress_tracker(args.register, args.data_root, args.output))
+    output = args.output or args.register.with_name("john_progress_tracker.xlsx")
+    print(build_progress_tracker(args.register, args.data_root, output))
 
 
 if __name__ == "__main__":

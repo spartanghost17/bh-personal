@@ -8,6 +8,8 @@ import {
   CssBaseline,
   IconButton,
   Stack,
+  Tab,
+  Tabs,
   ThemeProvider,
   Toolbar,
   Tooltip,
@@ -20,17 +22,38 @@ import TroubleshootIcon from '@mui/icons-material/Troubleshoot'
 import { api } from './api'
 import Dashboard from './components/Dashboard'
 import CompareView from './components/CompareView'
-import type { Job, Summary } from './types'
+import type { Dataset, Job, Summary } from './types'
 
 type Mode = 'light' | 'dark'
+type DashboardView = 'overview' | 'files'
+type DatasetData = { summary: Summary; jobs: Job[] }
+const DATASETS = [
+  { id: 'non-laserscan', label: 'Non-LaserScan' },
+  { id: 'emat', label: 'EMAT (LaserScan)' },
+] as const
+
+function showInUrl(dataset: Dataset, jobId?: string) {
+  const query = new URLSearchParams()
+  if (dataset === 'emat') query.set('dataset', dataset)
+  if (jobId) query.set('job', jobId)
+  const search = query.toString()
+  window.history.replaceState(null, '', window.location.pathname + (search ? `?${search}` : ''))
+}
 
 export default function App() {
   const [mode, setMode] = useState<Mode>(() => (localStorage.getItem('migration-review-mode') as Mode) || 'dark')
-  const [summary, setSummary] = useState<Summary>()
-  const [jobs, setJobs] = useState<Job[]>([])
-  const [selectedJob, setSelectedJob] = useState<Job>()
-  const [dashboardView, setDashboardView] = useState<'overview' | 'files'>('overview')
+  const [dataset, setDataset] = useState<Dataset>(() =>
+    new URLSearchParams(window.location.search).get('dataset') === 'emat' ? 'emat' : 'non-laserscan',
+  )
+  const [data, setData] = useState<Partial<Record<Dataset, DatasetData>>>({})
+  const [selectedJobId, setSelectedJobId] = useState(() => new URLSearchParams(window.location.search).get('job') ?? undefined)
+  const [dashboardViews, setDashboardViews] = useState<Record<Dataset, DashboardView>>({
+    'non-laserscan': 'overview',
+    emat: 'overview',
+  })
   const [error, setError] = useState('')
+  const activeData = data[dataset]
+  const selectedJob = activeData?.jobs.find((job) => job.job_id === selectedJobId)
 
   const theme = useMemo(() => createTheme({
     palette: {
@@ -47,15 +70,15 @@ export default function App() {
   }), [mode])
 
   useEffect(() => {
-    Promise.all([api.summary(), api.jobs()])
-      .then(([nextSummary, nextJobs]) => {
-        setSummary(nextSummary)
-        setJobs(nextJobs)
-        const requestedJob = new URLSearchParams(window.location.search).get('job')
-        if (requestedJob) setSelectedJob(nextJobs.find((job) => job.job_id === requestedJob))
+    let cancelled = false
+    const scopedApi = api[dataset]
+    Promise.all([scopedApi.summary(), scopedApi.jobs()])
+      .then(([summary, jobs]) => {
+        if (!cancelled) setData((previous) => ({ ...previous, [dataset]: { summary, jobs } }))
       })
-      .catch((reason: Error) => setError(reason.message))
-  }, [])
+      .catch((reason: Error) => { if (!cancelled) setError(reason.message) })
+    return () => { cancelled = true }
+  }, [dataset])
 
   const toggleMode = () => {
     const next = mode === 'dark' ? 'light' : 'dark'
@@ -64,13 +87,21 @@ export default function App() {
   }
 
   const inspectJob = (job: Job) => {
-    window.history.replaceState(null, '', `?job=${encodeURIComponent(job.job_id)}`)
-    setSelectedJob(job)
+    showInUrl(dataset, job.job_id)
+    setSelectedJobId(job.job_id)
   }
 
   const showDashboard = () => {
-    window.history.replaceState(null, '', window.location.pathname)
-    setSelectedJob(undefined)
+    showInUrl(dataset)
+    setSelectedJobId(undefined)
+  }
+
+  const selectDataset = (next: Dataset) => {
+    if (next === dataset) return
+    setDataset(next)
+    setSelectedJobId(undefined)
+    setError('')
+    showInUrl(next)
   }
 
   return (
@@ -93,10 +124,30 @@ export default function App() {
         </Toolbar>
       </AppBar>
       <Container maxWidth={false} sx={{ py: 2.5, px: { xs: 1.5, md: 3 } }}>
+        <Tabs value={dataset} onChange={(_event, next: Dataset) => selectDataset(next)} aria-label="Migration dataset" sx={{ mb: 2 }}>
+          {DATASETS.map(({ id, label }) => <Tab key={id} id={`dataset-${id}`} aria-controls={`panel-${id}`} value={id} label={label} />)}
+        </Tabs>
         {error && <Alert severity="error" sx={{ mb: 2 }}>{error}. Start the API with <code>npm run api</code>.</Alert>}
-        {!summary && !error && <Stack alignItems="center" py={12} gap={2}><CircularProgress /><Typography color="text.secondary">Reading the migration register…</Typography></Stack>}
-        {summary && <Box sx={{ display: selectedJob ? 'none' : undefined }}><Dashboard summary={summary} jobs={jobs} onInspect={inspectJob} view={dashboardView} onViewChange={setDashboardView} /></Box>}
-        {selectedJob && <CompareView job={selectedJob} onBack={showDashboard} darkMode={mode === 'dark'} />}
+        {DATASETS.map(({ id, label }) => {
+          const run = data[id]
+          const active = dataset === id
+          return (
+            <Box key={id} role="tabpanel" id={`panel-${id}`} aria-labelledby={`dataset-${id}`} hidden={!active}>
+              {active && !run && !error && <Stack alignItems="center" py={12} gap={2}><CircularProgress /><Typography color="text.secondary">Reading the migration register…</Typography></Stack>}
+              {run && !run.summary.registerAvailable && (
+                <Alert severity="info">Run the {label} migration notebook in Excel mode to populate this tab.</Alert>
+              )}
+              {run?.summary.registerAvailable && (
+                <Box hidden={active && Boolean(selectedJob)}>
+                  <Dashboard dataset={id} summary={run.summary} jobs={run.jobs} onInspect={inspectJob}
+                    view={dashboardViews[id]} onViewChange={(view) => setDashboardViews((previous) => ({ ...previous, [id]: view }))} />
+                </Box>
+              )}
+              {active && selectedJob && <CompareView key={`${dataset}-${selectedJob.job_id}`} dataset={dataset}
+                job={selectedJob} onBack={showDashboard} darkMode={mode === 'dark'} />}
+            </Box>
+          )
+        })}
       </Container>
     </ThemeProvider>
   )

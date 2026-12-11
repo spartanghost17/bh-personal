@@ -1,4 +1,5 @@
 export type Scalar = string | number | boolean | null
+export type Dataset = 'non-laserscan' | 'emat'
 
 export interface Job {
   job_id: string
@@ -18,6 +19,7 @@ export interface Job {
   error?: string
   source_rows_rejected?: number
   output_rows?: number
+  migration_route?: string
   review_count?: number
   elapsed_seconds?: number
   notebook_version?: string
@@ -26,19 +28,26 @@ export interface Job {
   audit_exists?: boolean
 }
 
-export interface Summary {
-  generatedAt: string
-  registerPath: string
+export interface SummaryMetrics {
   totalJobs: number
   migrationJobs: number
   skippedJobs: number
   completedJobs: number
+  convertedOutputs: number
   technicalFailures: number
   sourceRows: number
   outputRows: number
   statusCounts: Record<string, number>
   failureCounts: Record<string, number>
+}
+
+export interface Summary extends SummaryMetrics {
+  generatedAt: string
+  registerPath: string
+  registerAvailable: boolean
   yearCounts: Record<string, number>
+  yearSummaries: Record<string, SummaryMetrics>
+  stagedReview: { year: string; rows: number; sourceFile: string } | null
 }
 
 export interface Mapping {
@@ -46,6 +55,8 @@ export interface Mapping {
   sourceRow?: number
   sourceColumn?: number
   sourceHeader?: string
+  sourceDocument?: string
+  sourcePdfPage?: number
   targetRow?: number
   targetColumn?: number
   targetHeader?: string
@@ -103,11 +114,19 @@ export interface JobDetail {
   sourceSheets: string[]
   targetSheets: string[]
   mappings: Mapping[]
+  mappingLimitReached?: boolean
   rowLineage: Record<string, Scalar>[]
   issues: Issue[]
   columnMapping: Record<string, Scalar>[]
   performanceEvidence: PerformanceEvidence[]
+  rowTraceAvailable?: boolean
+  auditAvailable?: boolean
+  sourceNotes?: string[]
+  sourceColumnHeaders?: Record<number, string>
+  performanceCertainty?: number
 }
+
+export type RowTrace = Pick<JobDetail, 'mappings' | 'performanceEvidence'>
 
 export interface GridData {
   path: string
