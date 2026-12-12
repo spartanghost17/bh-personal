@@ -19,8 +19,7 @@ function datasetApi(dataset: Dataset) {
     jobAuditXlsxUrl: (jobId: string) => `${jobPath(jobId)}/audit.xlsx`,
     jobFindingsXlsxUrl: (jobId: string) => `${jobPath(jobId)}/findings.xlsx`,
     jobFindingsCsvUrl: (jobId: string) => `${jobPath(jobId)}/findings.csv`,
-    summary: () => request<Summary>(`${base}/summary`),
-    jobs: () => request<Job[]>(`${base}/jobs`),
+    dashboard: () => request<{ summary: Summary; jobs: Job[] }>(`${base}/dashboard`),
     job: (jobId: string, signal?: AbortSignal) => request<JobDetail>(`${jobPath(jobId)}?findingsEvidence=1`, signal),
     trace: (jobId: string, row: number, signal?: AbortSignal) => request<RowTrace>(`${jobPath(jobId)}/trace?row=${row}`, signal),
     grid: (

@@ -45,6 +45,7 @@ export interface Summary extends SummaryMetrics {
   generatedAt: string
   registerPath: string
   registerAvailable: boolean
+  checkpointOnly: boolean
   yearCounts: Record<string, number>
   yearSummaries: Record<string, SummaryMetrics>
   stagedReview: { year: string; rows: number; sourceFile: string } | null

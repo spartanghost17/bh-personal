@@ -26,6 +26,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
+from functools import lru_cache
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -112,25 +113,35 @@ def batch_finished(register: Path) -> bool:
     return bool(re.search(r"^Run finished\b", log.rsplit("DIGDB run started", 1)[-1], flags=re.MULTILINE))
 
 
-def latest_emat_register(project_root: Path, explicit_root: str | None = None) -> Path:
+def latest_emat_register(
+    project_root: Path, explicit_root: str | None = None, *, include_checkpoints: bool = False,
+) -> Path:
     if explicit_root:
         return Path(explicit_root).resolve() / "migration_master_register.xlsx"
     output = project_root / "discovery_output"
     canonical = output / "laserscan" / "migration_master_register.xlsx"
-    if canonical.is_file() and batch_finished(canonical):
-        return canonical
-    completed = []
+    candidates = []
     for register in output.glob("*/migration_master_register.xlsx"):
-        name = register.parent.name
-        if not _is_emat_folder(name) or not name.casefold().endswith("migration"):
+        name = register.parent.name.casefold()
+        if not _is_emat_folder(name) or not register.is_file():
+            continue
+        if name == "laserscan_2021_2022":
+            scope = 1
+        elif name == "laserscan_migration_pilot" and include_checkpoints:
+            scope = 0
+        elif register == canonical or name.endswith("migration"):
+            scope = 2
+        else:
             continue
         log = register.with_name("migration_errors.txt")
-        if log.is_file() and not batch_finished(register):
+        finished = not log.is_file() or batch_finished(register)
+        if not finished and not include_checkpoints:
             continue
-        completed.append(register)
-    return max(completed, key=lambda path: path.stat().st_mtime_ns, default=(
-        output / "laserscan_migration" / "migration_master_register.xlsx"
-    ))
+        try:
+            candidates.append(((finished, scope, register == canonical, register.stat().st_mtime_ns), register))
+        except FileNotFoundError:
+            continue
+    return max(candidates, key=lambda candidate: candidate[0])[1] if candidates else canonical
 
 
 EXPLICIT_OUTPUT_ROOT = os.environ.get("DIGDB_OUTPUT_ROOT")
@@ -678,7 +689,13 @@ class MigrationRepository:
         return self.register_path.parent / "2021" / "2021 LaserScan review candidates.xlsx"
 
     def summary(self, *, include_staged_review: bool = False) -> dict[str, Any]:
+        return self._summarize(self._load_jobs(), include_staged_review)
+
+    def dashboard(self, *, include_staged_review: bool = False) -> dict[str, Any]:
         jobs = self._load_jobs()
+        return {"summary": self._summarize(jobs, include_staged_review), "jobs": jobs}
+
+    def _summarize(self, jobs: list[dict[str, Any]], include_staged_review: bool) -> dict[str, Any]:
         by_year = defaultdict(list)
         for job in jobs:
             by_year[job.get("source_year") or "Other"].append(job)
@@ -700,6 +717,8 @@ class MigrationRepository:
             "generatedAt": datetime.now().astimezone().isoformat(),
             "registerPath": str(self.register_path),
             "registerAvailable": self.register_path.is_file(),
+            "checkpointOnly": self.register_path.with_name("migration_errors.txt").is_file()
+            and not batch_finished(self.register_path),
             **self._summary_metrics(jobs),
             "yearCounts": {year: len(items) for year, items in sorted(by_year.items())},
             "yearSummaries": {year: self._summary_metrics(items) for year, items in by_year.items()},
@@ -722,6 +741,7 @@ class MigrationRepository:
         source_path = safe_path(job.get("source_workbook"))
         output_path = safe_path(job.get("output_workbook"))
         audit_path = safe_path(job.get("audit_workbook"))
+        skip_reason = job.get("source_worksheets") if str(job.get("status") or "").startswith("SKIPPED_") else None
         detail: dict[str, Any] = {
             "job": job,
             "sourceSheets": workbook_sheet_names(source_path),
@@ -734,7 +754,7 @@ class MigrationRepository:
             "performanceEvidence": [],
             "rowTraceAvailable": False,
             "auditAvailable": bool(audit_path and audit_path.is_file()),
-            "sourceNotes": [],
+            "sourceNotes": [skip_reason] if skip_reason else [],
             "sourceColumnHeaders": {},
         }
         if source_path and source_path.is_relative_to(PROJECT_ROOT / "data"):
@@ -749,7 +769,7 @@ class MigrationRepository:
             except (OSError, ValueError):
                 scan = None
             if isinstance(scan, dict) and scan.get("migration_route") == "LASERSCAN_TEMPLATE_COPY":
-                detail["sourceNotes"] = scan.get("skipped", [])
+                detail["sourceNotes"] = scan.get("skipped") or detail["sourceNotes"]
                 match = next((item for item in scan.get("scans", []) if item["source_sheet"] == job.get("source_worksheets")), None)
                 if match and match["source_sheet"] in detail["sourceSheets"]:
                     source_workbook = open_audit(source_path)
@@ -1587,12 +1607,17 @@ def build_latest_emma_review(project_root: Path, *, register: Path | None = None
 
 REPOSITORY = MigrationRepository()
 EXPLICIT_EMAT = EXPLICIT_OUTPUT_ROOT and _is_emat_folder(Path(EXPLICIT_OUTPUT_ROOT).name)
-REPOSITORIES = {
-    "non-laserscan": MigrationRepository(latest_complete_register(PROJECT_ROOT)) if EXPLICIT_EMAT else REPOSITORY,
-    "emat": MigrationRepository(latest_emat_register(
-        PROJECT_ROOT, os.environ.get("DIGDB_EMAT_OUTPUT_ROOT") or (EXPLICIT_OUTPUT_ROOT if EXPLICIT_EMAT else None),
-    )),
-}
+NON_LASER_REPOSITORY = MigrationRepository(latest_complete_register(PROJECT_ROOT)) if EXPLICIT_EMAT else REPOSITORY
+
+
+@lru_cache(maxsize=8)
+def repository_for_register(register_path: Path) -> MigrationRepository:
+    return MigrationRepository(register_path)
+
+
+def emat_repository() -> MigrationRepository:
+    override = os.environ.get("DIGDB_EMAT_OUTPUT_ROOT") or (EXPLICIT_OUTPUT_ROOT if EXPLICIT_EMAT else None)
+    return repository_for_register(latest_emat_register(PROJECT_ROOT, override, include_checkpoints=True))
 
 
 class RequestHandler(BaseHTTPRequestHandler):
@@ -1640,16 +1665,19 @@ class RequestHandler(BaseHTTPRequestHandler):
         path = parsed.path
         scoped = re.match(r"^/api/(non-laserscan|emat)(?=/)", path)
         emat_scope = scoped is not None and scoped[1] == "emat"
-        repository = REPOSITORY
-        if scoped:
-            repository = REPOSITORIES[scoped[1]]
-            path = "/api" + path[scoped.end():]
         try:
+            repository = REPOSITORY
+            if scoped:
+                repository = emat_repository() if emat_scope else NON_LASER_REPOSITORY
+                path = "/api" + path[scoped.end():]
             if path == "/api/health":
                 self.send_json(repository.health())
                 return
             if path == "/api/summary":
                 self.send_json(repository.summary(include_staged_review=emat_scope))
+                return
+            if path == "/api/dashboard":
+                self.send_json(repository.dashboard(include_staged_review=emat_scope))
                 return
             if path == "/api/jobs":
                 self.send_json(repository.jobs())

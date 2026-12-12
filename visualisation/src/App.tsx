@@ -3,6 +3,7 @@ import {
   Alert,
   AppBar,
   Box,
+  Button,
   CircularProgress,
   Container,
   CssBaseline,
@@ -52,6 +53,7 @@ export default function App() {
     emat: 'overview',
   })
   const [error, setError] = useState('')
+  const [refresh, setRefresh] = useState(0)
   const activeData = data[dataset]
   const selectedJob = activeData?.jobs.find((job) => job.job_id === selectedJobId)
 
@@ -72,13 +74,13 @@ export default function App() {
   useEffect(() => {
     let cancelled = false
     const scopedApi = api[dataset]
-    Promise.all([scopedApi.summary(), scopedApi.jobs()])
-      .then(([summary, jobs]) => {
-        if (!cancelled) setData((previous) => ({ ...previous, [dataset]: { summary, jobs } }))
+    scopedApi.dashboard()
+      .then((run) => {
+        if (!cancelled) setData((previous) => ({ ...previous, [dataset]: run }))
       })
       .catch((reason: Error) => { if (!cancelled) setError(reason.message) })
     return () => { cancelled = true }
-  }, [dataset])
+  }, [dataset, refresh])
 
   const toggleMode = () => {
     const next = mode === 'dark' ? 'light' : 'dark'
@@ -135,7 +137,17 @@ export default function App() {
             <Box key={id} role="tabpanel" id={`panel-${id}`} aria-labelledby={`dataset-${id}`} hidden={!active}>
               {active && !run && !error && <Stack alignItems="center" py={12} gap={2}><CircularProgress /><Typography color="text.secondary">Reading the migration register…</Typography></Stack>}
               {run && !run.summary.registerAvailable && (
-                <Alert severity="info">Run the {label} migration notebook in Excel mode to populate this tab.</Alert>
+                <Alert severity="info" action={<Button size="small" onClick={() => {
+                  setError('')
+                  setRefresh((value) => value + 1)
+                }}>Check again</Button>}>
+                  <Typography variant="body2">Could not find a saved {label} Excel register.</Typography>
+                  <Typography variant="body2">Expected <code>{run.summary.registerPath}</code></Typography>
+                  <Typography variant="body2">
+                    {id === 'emat' ? <>Check that the LaserScan notebook ran with <code>MODE = 'excel'</code> in this checkout.</>
+                      : 'Check that the Non-LaserScan notebook ran in Excel mode in this checkout.'}
+                  </Typography>
+                </Alert>
               )}
               {run?.summary.registerAvailable && (
                 <Box hidden={active && Boolean(selectedJob)}>

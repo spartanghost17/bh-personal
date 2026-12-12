@@ -12,7 +12,7 @@ from zipfile import ZipFile
 
 from openpyxl import Workbook, load_workbook
 
-from backend.server import MigrationRepository, bounded_migration_folder_name, compact_filename, effective_failure_code, latest_complete_register, latest_emat_register, outcome_category, parse_json_cell, row_dicts, source_identity
+from backend.server import MigrationRepository, bounded_migration_folder_name, compact_filename, effective_failure_code, emat_repository, latest_complete_register, latest_emat_register, outcome_category, parse_json_cell, row_dicts, source_identity
 from backend.audit_reader import open_audit
 from backend.server import laser_audit_row
 
@@ -158,6 +158,37 @@ class RepositoryTests(unittest.TestCase):
                 (run / "migration_errors.txt").write_text(log, encoding="utf-8")
             expected = output / "laserscan_context_migration/migration_master_register.xlsx"
             self.assertEqual(latest_emat_register(root), expected)
+
+    def test_emat_discovers_saved_checkpoint_and_archive_without_restarting(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            output = root / "discovery_output"
+            canonical = output / "laserscan/migration_master_register.xlsx"
+            archive = output / "laserscan_2021_2022/migration_master_register.xlsx"
+            planning = output / "laserscan_planning/migration_master_register.xlsx"
+            with patch("backend.server.PROJECT_ROOT", root), patch.dict(os.environ, {"DIGDB_EMAT_OUTPUT_ROOT": ""}):
+                planning.parent.mkdir(parents=True)
+                planning.touch()
+                self.assertFalse(emat_repository().health()["ok"])
+
+                canonical.parent.mkdir()
+                workbook = Workbook()
+                workbook.active.title = "Contract Register"
+                workbook.active.append(["source_workbook", "status"])
+                workbook.active.append([str(root / "data/2022/LaserScan/report.xlsx"), "FAILED_VALIDATION"])
+                workbook.save(canonical)
+                log = canonical.with_name("migration_errors.txt")
+                log.write_text("DIGDB run started today", encoding="utf-8")
+                self.assertTrue(emat_repository().summary()["checkpointOnly"])
+                self.assertEqual(emat_repository().jobs()[0]["source_year"], "2022")
+
+                archive.parent.mkdir()
+                workbook.save(archive)
+                archive.with_name("migration_errors.txt").write_text("Run finished yesterday", encoding="utf-8")
+                self.assertEqual(emat_repository().register_path, archive)
+                log.write_text("DIGDB run started today\nRun finished today", encoding="utf-8")
+                self.assertEqual(emat_repository().register_path, canonical)
+                self.assertFalse(emat_repository().summary()["checkpointOnly"])
 
     def test_combined_emma_package_uses_register_type_and_retains_skipped_source_note(self) -> None:
         with tempfile.TemporaryDirectory() as folder:

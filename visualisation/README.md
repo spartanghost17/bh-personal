@@ -16,12 +16,15 @@ npm run dev
 generated locally and is intentionally not committed to Git.
 
 Open <http://127.0.0.1:5173>. The command starts both the Python API and the
-Vite frontend. The Non-LaserScan and EMAT tabs use the completed registers in
-`discovery_output/non-laserscan` and `discovery_output/laserscan`. Restart the
-server after the first full run to load the new register paths.
+Vite frontend. The Non-LaserScan and EMAT tabs use the registers in
+`discovery_output/non-laserscan` and `discovery_output/laserscan`. EMAT checks for
+the register on each request. If you opened the tab before Excel saved a register,
+use **Check again**. EMAT can also open archive runs and saved checkpoints.
+Set `DIGDB_EMAT_OUTPUT_ROOT` before starting the API if your LaserScan notebook
+wrote to a custom output folder.
 
-Use **Source year** to filter the progress overview and file register within
-each dataset. In EMAT, choose **2021** to download the staged review workbook
+Select one or more **Source years** to filter the progress overview and file
+register within each dataset. In EMAT, include **2021** to download the staged review workbook
 when available. The original `.xlsb` is packaged with Emma's review files.
 
 To serve a production build on one port:

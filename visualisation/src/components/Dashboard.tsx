@@ -5,13 +5,17 @@ import {
   Button,
   Card,
   CardContent,
+  Checkbox,
   Chip,
+  FormControl,
   Grid,
+  InputLabel,
+  ListItemText,
   MenuItem,
+  Select,
   Stack,
   Tab,
   Tabs,
-  TextField,
   Typography,
 } from '@mui/material'
 import type { Dataset, Job, Summary, SummaryMetrics } from '../types'
@@ -48,6 +52,26 @@ const EMPTY_YEAR: SummaryMetrics = {
   totalJobs: 0, migrationJobs: 0, skippedJobs: 0, completedJobs: 0, convertedOutputs: 0,
   technicalFailures: 0, sourceRows: 0, outputRows: 0, statusCounts: {}, failureCounts: {},
 }
+const METRIC_TOTALS = [
+  'totalJobs', 'migrationJobs', 'skippedJobs', 'completedJobs', 'convertedOutputs',
+  'technicalFailures', 'sourceRows', 'outputRows',
+] as const
+
+function metricsForYears(summary: Summary, years: string[]): SummaryMetrics {
+  if (years.length === 0) return summary
+  const totals: SummaryMetrics = { ...EMPTY_YEAR, statusCounts: {}, failureCounts: {} }
+  for (const year of years) {
+    const annual = summary.yearSummaries?.[year]
+    if (!annual) continue
+    for (const key of METRIC_TOTALS) totals[key] += annual[key]
+    for (const group of ['statusCounts', 'failureCounts'] as const) {
+      for (const [name, count] of Object.entries(annual[group])) {
+        totals[group][name] = (totals[group][name] ?? 0) + count
+      }
+    }
+  }
+  return totals
+}
 
 function MetricCard({ label, value, note }: { label: string; value: string | number; note: string }) {
   return (
@@ -62,12 +86,14 @@ function MetricCard({ label, value, note }: { label: string; value: string | num
 }
 
 export default function Dashboard({ dataset, summary, jobs, onInspect, view, onViewChange }: DashboardProps) {
-  const [year, setYear] = useState('all')
+  const [years, setYears] = useState<string[]>([])
+  const allYears = years.length === 0
+  const yearLabelId = `${dataset}-source-years`
   const availableYears = [...new Set([...MIGRATION_YEARS, ...Object.keys(summary.yearCounts)])].sort()
-  const yearJobs = year === 'all' ? jobs : jobs.filter((job) => (job.source_year || 'Other') === year)
-  const metrics = year === 'all' ? summary : summary.yearSummaries?.[year] ?? EMPTY_YEAR
+  const yearJobs = allYears ? jobs : jobs.filter((job) => years.includes(job.source_year || 'Other'))
+  const metrics = metricsForYears(summary, years)
   const staged = summary.stagedReview
-  const showStaged = staged && (year === 'all' || year === staged.year)
+  const showStaged = staged && (allYears || years.includes(staged.year))
   const statuses = Object.entries(metrics.statusCounts).map(([name, value]) => ({ name, value }))
   const failures = Object.entries(metrics.failureCounts)
     .filter(([name]) => name !== 'None')
@@ -89,13 +115,27 @@ export default function Dashboard({ dataset, summary, jobs, onInspect, view, onV
     <Stack spacing={2.5}>
       <Stack direction={{ xs: 'column', sm: 'row' }} alignItems={{ sm: 'center' }} justifyContent="space-between" gap={1.5}>
         <Typography variant="h4">Migration progress</Typography>
-        <TextField select size="small" label="Source year" value={year}
-          onChange={(event) => setYear(event.target.value)} sx={{ minWidth: 150 }}>
-          <MenuItem value="all">All years</MenuItem>
-          {availableYears.map((option) => <MenuItem key={option} value={option}>{option}</MenuItem>)}
-        </TextField>
+        <FormControl size="small" sx={{ minWidth: 185 }}>
+          <InputLabel id={yearLabelId} shrink>Source years</InputLabel>
+          <Select<string[]> multiple displayEmpty labelId={yearLabelId} label="Source years"
+            value={years} renderValue={(selection) => selection.length ? selection.join(', ') : 'All years'}
+            onChange={(event) => {
+              const selection = typeof event.target.value === 'string' ? event.target.value.split(',') : event.target.value
+              setYears(selection.includes('all') ? [] : [...selection].sort())
+            }}>
+            <MenuItem value="all"><Checkbox checked={allYears} tabIndex={-1} /><ListItemText primary="All years" /></MenuItem>
+            {availableYears.map((option) => (
+              <MenuItem key={option} value={option}>
+                <Checkbox checked={years.includes(option)} tabIndex={-1} /><ListItemText primary={option} />
+              </MenuItem>
+            ))}
+          </Select>
+        </FormControl>
       </Stack>
 
+      {summary.checkpointOnly && (
+        <Alert severity="info">Showing the latest saved checkpoint for this run. Refresh after the notebook finishes to load the final register.</Alert>
+      )}
       {plannedJobs > 0 && (
         <Alert severity="warning">
           <strong>Plan-only register:</strong> {plannedJobs} jobs were prepared but Excel migration and persisted validation did not run. No migrated workbooks or Emma review packages can be produced from this register. Run the notebook in <code>excel</code> mode.
@@ -120,8 +160,8 @@ export default function Dashboard({ dataset, summary, jobs, onInspect, view, onV
 
       {view === 'overview' && yearJobs.length === 0 && (
         <Alert severity="info">
-          {showStaged ? 'This year has a staged review workbook and no migrated outputs.'
-            : year === 'all' ? 'No migration records are available.' : `No migration records for ${year}.`}
+          {showStaged ? 'The selection contains a staged review workbook and no migrated outputs.'
+            : allYears ? 'No migration records are available.' : `No migration records for ${years.join(', ')}.`}
         </Alert>
       )}
       {view === 'overview' && yearJobs.length > 0 && <>
@@ -194,7 +234,7 @@ export default function Dashboard({ dataset, summary, jobs, onInspect, view, onV
       </Grid>
 
       </>}
-      {view === 'files' && <FileRegister key={year} dataset={dataset} jobs={yearJobs} onInspect={onInspect} />}
+      {view === 'files' && <FileRegister key={years.join(',')} dataset={dataset} jobs={yearJobs} onInspect={onInspect} />}
     </Stack>
   )
 }
