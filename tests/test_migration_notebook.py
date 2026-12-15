@@ -154,6 +154,22 @@ class MigrationRegressionTests(unittest.TestCase):
         self.assertEqual({w['target_col']: w['value'] for w in writes}, {90: -1, 91: 0, 92: 1})
         self.assertIn('Excavation Correlation!', evidence[2]['reason'])
 
+    def test_configured_source_recalculates_its_known_pre_review_copy(self):
+        source = DATA_ROOT / '2025/Non-LaserScan/New correlation/450455_30I_corr_mfl.xlsm'
+        record = self.ns['extract_source'](source, self.authorities)['target_sheets'][0]['records'][0]
+        values = list(record.values)
+        values[record.bindings[92]-1] = 1
+        record = replace(record, values=tuple(values))
+        known_digest = self.ns['PRE_REVIEW_PERFORMANCE_DIGESTS'][source.name]
+        with patch.dict(self.ns, {'file_digest': lambda path: known_digest}):
+            previous = self.ns['plan_target_schema']([record], self.authorities)
+        self.assertEqual(previous['reviewed_performance'], {})
+        self.assertTrue(any(note['issue_code'] == 'PRE_REVIEW_PERFORMANCE_RECALCULATED'
+                            for note in previous['operational_notes']))
+        with patch.dict(self.ns, {'file_digest': lambda path: 'changed workbook digest'}):
+            revised = self.ns['plan_target_schema']([record], self.authorities)
+        self.assertEqual(revised['reviewed_performance'][(6, 92)]['value'], 1)
+
     def test_target_schema_general_format_clock_fraction_feeds_orientation_button(self):
         source = DATA_ROOT / '2024/Non LaserScan/New Correlation/451252_20A_corr_mfl.xlsm'
         record = self.ns['extract_source'](source, self.authorities)['target_sheets'][0]['records'][0]
