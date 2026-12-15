@@ -18,6 +18,7 @@ from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.hyperlink import Hyperlink
 
 from digdb.john_visuals import render_report_images
+from digdb.source_paths import source_root
 
 
 YEARS = (2023, 2024, 2025)
@@ -784,7 +785,7 @@ def main() -> None:
     if not register.is_file():
         register = Path("discovery_output/optimized_migration/migration_master_register.xlsx")
     parser.add_argument("--register", type=Path, default=register)
-    parser.add_argument("--data-root", type=Path, default=Path("data"))
+    parser.add_argument("--data-root", type=Path, default=source_root(Path.cwd()))
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     output = args.output or args.register.with_name("john_progress_tracker.xlsx")

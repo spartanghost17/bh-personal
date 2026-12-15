@@ -28,5 +28,7 @@ visualisation/.cache/
 *_migration_findings.xlsx
 
 data-fake/
-data/
-migration_input_config/
+/data/
+/data-input/
+/data-sample/
+/migration_input_config/

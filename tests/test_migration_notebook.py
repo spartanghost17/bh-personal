@@ -20,9 +20,11 @@ from zipfile import ZipFile
 from openpyxl import Workbook, load_workbook
 from digdb.target_schema import RECOMPUTED_COLUMNS, build_target_column_map, unchanged_ili_carryforwards
 from digdb.tolerances import format_tolerance_bounds
+from digdb.source_paths import source_root
 from digdb.progress_tracker import _effective_failure_code, _file_business_state, _finding_summaries, _source_key, _top_target_findings, build_progress_tracker
 
 ROOT = Path(__file__).resolve().parents[1]
+DATA_ROOT = source_root(ROOT)
 NOTEBOOK = ROOT / 'src/notebook/digdb_discovery_cleansing_and_migration_sizing_v5_85-full-migration.ipynb'
 
 
@@ -105,7 +107,7 @@ class MigrationRegressionTests(unittest.TestCase):
         self.assertTrue(all(s['category'] in {'direct', 'derived', 'macro-populated', 'intentionally blank'} for s in specs))
 
     def test_existing_target_layout_is_rebuilt_in_current_template_with_lineage(self):
-        source = ROOT / 'data/2024/Non LaserScan/New Correlation/451252_20A_corr_mfl.xlsm'
+        source = DATA_ROOT / '2024/Non LaserScan/New Correlation/451252_20A_corr_mfl.xlsm'
         stage = self.ns['extract_source'](source, self.authorities)
         target = stage['target_sheets'][0]
         records = target['records']
@@ -124,7 +126,7 @@ class MigrationRegressionTests(unittest.TestCase):
         self.assertIn('run_excel_job(output, records, plan', source_code)
 
     def test_existing_target_layout_splits_multiple_contracts(self):
-        source = ROOT / 'data/2025/Non-LaserScan/Kinder Morgan/2025 KMI Performance_corr_mfl.xlsm'
+        source = DATA_ROOT / '2025/Non-LaserScan/Kinder Morgan/2025 KMI Performance_corr_mfl.xlsm'
         stage = self.ns['extract_source'](source, self.authorities)
         groups = stage['target_sheets']
         self.assertGreater(len(groups), 1)
@@ -135,7 +137,7 @@ class MigrationRegressionTests(unittest.TestCase):
                             {group['contract_id']} for group in groups))
 
     def test_reviewed_performance_uses_only_valid_flags_from_opted_in_sources(self):
-        source = ROOT / 'data/2024/Non LaserScan/New Correlation/451252_20A_corr_mfl.xlsm'
+        source = DATA_ROOT / '2024/Non LaserScan/New Correlation/451252_20A_corr_mfl.xlsm'
         record = self.ns['extract_source'](source, self.authorities)['target_sheets'][0]['records'][0]
         values = list(record.values)
         for col, value in {90: -1, 91: 0, 92: 1, 93: 'unreviewed', 94: True, 95: None}.items():
@@ -153,7 +155,7 @@ class MigrationRegressionTests(unittest.TestCase):
         self.assertIn('Excavation Correlation!', evidence[2]['reason'])
 
     def test_target_schema_general_format_clock_fraction_feeds_orientation_button(self):
-        source = ROOT / 'data/2024/Non LaserScan/New Correlation/451252_20A_corr_mfl.xlsm'
+        source = DATA_ROOT / '2024/Non LaserScan/New Correlation/451252_20A_corr_mfl.xlsm'
         record = self.ns['extract_source'](source, self.authorities)['target_sheets'][0]['records'][0]
         values = list(record.values)
         values[record.bindings[48]-1] = 80 / 1440
@@ -163,7 +165,7 @@ class MigrationRegressionTests(unittest.TestCase):
         self.assertEqual(item['treatment'], 'EXCEL_TIME_FRACTION_TO_HHMM')
 
     def test_target_schema_optional_report_note_is_audited_without_business_review(self):
-        source = ROOT / 'data/2024/Non LaserScan/New Correlation/451252_20A_corr_mfl.xlsm'
+        source = DATA_ROOT / '2024/Non LaserScan/New Correlation/451252_20A_corr_mfl.xlsm'
         record = self.ns['extract_source'](source, self.authorities)['target_sheets'][0]['records'][0]
         values = list(record.values)
         values[record.bindings[12]-1] = 'To be issued'
@@ -174,7 +176,7 @@ class MigrationRegressionTests(unittest.TestCase):
         self.assertFalse(any(item.get('target_col') == 12 for item in plan['reviews']))
 
     def test_existing_target_measurements_follow_each_source_column_unit(self):
-        source = ROOT / 'data/2024/Non LaserScan/New Correlation/451252_20A_corr_mfl.xlsm'
+        source = DATA_ROOT / '2024/Non LaserScan/New Correlation/451252_20A_corr_mfl.xlsm'
         record = self.ns['extract_source'](source, self.authorities)['target_sheets'][0]['records'][0]
         values, labels = list(record.values), list(record.unit_labels)
         cases = ((23, 2, '(ft)', 609.6), (29, .2, '(in)', 5.08), (40, 100, '(ft)', 30.48),
@@ -196,7 +198,7 @@ class MigrationRegressionTests(unittest.TestCase):
             self.ns['convert_target_schema_measurement'](3, 23, 'unspecified feet or metres')
 
     def test_existing_target_real_feet_column_converts_before_template_write(self):
-        source = ROOT / 'data/2025/Non-LaserScan/New correlation/450455_30I_corr_mfl.xlsm'
+        source = DATA_ROOT / '2025/Non-LaserScan/New correlation/450455_30I_corr_mfl.xlsm'
         record = self.ns['extract_source'](source, self.authorities)['target_sheets'][0]['records'][0]
         native = record.bindings[40]
         self.assertEqual(record.unit_labels[native-1], '(ft)')
@@ -211,7 +213,7 @@ class MigrationRegressionTests(unittest.TestCase):
         self.assertEqual(item['treatment'], 'SOURCE_COLUMN_UNIT_CONVERSION')
 
     def test_mislabeled_new_schema_mils_and_inches_are_converted_with_review(self):
-        source = ROOT / 'data/2025/Non-LaserScan/New correlation/451622_20D_corr_mfl.xlsm'
+        source = DATA_ROOT / '2025/Non-LaserScan/New correlation/451622_20D_corr_mfl.xlsm'
         record = self.ns['extract_source'](source, self.authorities)['target_sheets'][0]['records'][0]
         self.assertIn('mils/inches', self.ns['source_unit_contradiction'](record))
         plan = self.ns['plan_target_schema']([record], self.authorities)
@@ -228,7 +230,7 @@ class MigrationRegressionTests(unittest.TestCase):
         self.assertIsNone(self.ns['source_unit_contradiction'](replace(record, values=tuple(values))))
 
     def test_depth_button_result_takes_priority_when_raw_mm_is_available(self):
-        source = ROOT / 'data/2024/Non LaserScan/New Correlation/453187_06A_corr_mfl.xlsm'
+        source = DATA_ROOT / '2024/Non LaserScan/New Correlation/453187_06A_corr_mfl.xlsm'
         record = self.ns['extract_source'](source, self.authorities)['target_sheets'][0]['records'][0]
         values = list(record.values)
         values[record.bindings[30]-1] = 99
@@ -245,7 +247,7 @@ class MigrationRegressionTests(unittest.TestCase):
             self.assertEqual(audit['treatment'], 'TEMPLATE_DEPTH_BUTTON')
 
     def test_existing_target_dates_are_calendar_dates_before_excel_write(self):
-        source = ROOT / 'data/2024/Non LaserScan/Kinder Morgan/KMI 2024 Annual Performance_corr_mfl.xlsm'
+        source = DATA_ROOT / '2024/Non LaserScan/Kinder Morgan/KMI 2024 Annual Performance_corr_mfl.xlsm'
         stage = self.ns['extract_source'](source, self.authorities)
         records = next(group['records'] for group in stage['target_sheets']
                        if group['contract_id'] == '451177_06B')
@@ -256,7 +258,7 @@ class MigrationRegressionTests(unittest.TestCase):
                              for item in plan['reviews']))
 
     def test_existing_target_uses_approved_selectable_and_rca_pair(self):
-        source = ROOT / 'data/2024/Non LaserScan/New Correlation/453187_06A_corr_mfl.xlsm'
+        source = DATA_ROOT / '2024/Non LaserScan/New Correlation/453187_06A_corr_mfl.xlsm'
         target = self.ns['extract_source'](source, self.authorities)['target_sheets'][0]
         record = target['records'][0]
         plan = self.ns['plan_target_schema']([record], self.authorities)
@@ -264,7 +266,7 @@ class MigrationRegressionTests(unittest.TestCase):
         self.assertEqual(plan['writes'][(6, 18)]['value'], 'Metal Loss')
         self.assertEqual(plan['writes'][(6, 41)]['value'], 'Metal Loss')
 
-        source = ROOT / 'data/2024/Non LaserScan/Kinder Morgan/KMI 2024 Annual Performance_corr_mfl.xlsm'
+        source = DATA_ROOT / '2024/Non LaserScan/Kinder Morgan/KMI 2024 Annual Performance_corr_mfl.xlsm'
         groups = self.ns['extract_source'](source, self.authorities)['target_sheets']
         records = next(group['records'] for group in groups if group['contract_id'] == '451614_12D')
         plan = self.ns['plan_target_schema'](records, self.authorities)
@@ -275,7 +277,7 @@ class MigrationRegressionTests(unittest.TestCase):
         self.assertTrue(all(plan['writes'][(row, 83)]['value'] == 'Measurements' for row, _ in derived))
 
     def test_emma_453821_08b_location_alias_is_normalized_before_poi(self):
-        source = ROOT / 'data/2025/Non-LaserScan/New correlation/453821_CRC_corr_mfl (Stage 1) _Updated with HydroForm.xlsm'
+        source = DATA_ROOT / '2025/Non-LaserScan/New correlation/453821_CRC_corr_mfl (Stage 1) _Updated with HydroForm.xlsm'
         groups = self.ns['extract_source'](source, self.authorities)['target_sheets']
         records = next(group['records'] for group in groups if group['contract_id'] == '453821_08B')
         plan = self.ns['plan_target_schema'](records, self.authorities)
@@ -298,7 +300,7 @@ class MigrationRegressionTests(unittest.TestCase):
         self.assertEqual(self.ns['evaluate_performance'](values, False, .8)[0][1], 1)
 
     def test_unrecognized_target_location_is_blank_and_traceable(self):
-        source = ROOT / 'data/2025/Non-LaserScan/New correlation/453821_CRC_corr_mfl (Stage 1) _Updated with HydroForm.xlsm'
+        source = DATA_ROOT / '2025/Non-LaserScan/New correlation/453821_CRC_corr_mfl (Stage 1) _Updated with HydroForm.xlsm'
         groups = self.ns['extract_source'](source, self.authorities)['target_sheets']
         record = next(group['records'][0] for group in groups if group['contract_id'] == '453821_08B')
         values = list(record.values)
@@ -310,7 +312,7 @@ class MigrationRegressionTests(unittest.TestCase):
                             for item in plan['reviews']))
 
     def test_existing_target_approved_feature_codes_use_subclassification_dropdown(self):
-        source = ROOT / 'data/2025/Non-LaserScan/New correlation/453821_CRC_corr_mfl (Stage 1) _Updated with HydroForm.xlsm'
+        source = DATA_ROOT / '2025/Non-LaserScan/New correlation/453821_CRC_corr_mfl (Stage 1) _Updated with HydroForm.xlsm'
         groups = self.ns['extract_source'](source, self.authorities)['target_sheets']
         record = next(group['records'][0] for group in groups if group['contract_id'] == '453821_08B')
         values = list(record.values)
@@ -326,7 +328,7 @@ class MigrationRegressionTests(unittest.TestCase):
                             and item['target_col'] == 18 for item in plan['reviews']))
 
     def test_feature_mapping_applies_nde_and_ili_contexts_without_overwriting_conflicts(self):
-        source = ROOT / 'data/2025/Non-LaserScan/New correlation/453821_CRC_corr_mfl (Stage 1) _Updated with HydroForm.xlsm'
+        source = DATA_ROOT / '2025/Non-LaserScan/New correlation/453821_CRC_corr_mfl (Stage 1) _Updated with HydroForm.xlsm'
         groups = self.ns['extract_source'](source, self.authorities)['target_sheets']
         record = next(group['records'][0] for group in groups if group['contract_id'] == '453821_08B')
         values = list(record.values)
@@ -353,7 +355,7 @@ class MigrationRegressionTests(unittest.TestCase):
                             and x['source_value'] == 'EXT' for x in plan['reviews']))
 
     def test_existing_target_rca_category_conflict_uses_approved_pair_and_records_source(self):
-        source = ROOT / 'data/2025/Non-LaserScan/New correlation/453821_CRC_corr_mfl (Stage 1) _Updated with HydroForm.xlsm'
+        source = DATA_ROOT / '2025/Non-LaserScan/New correlation/453821_CRC_corr_mfl (Stage 1) _Updated with HydroForm.xlsm'
         groups = self.ns['extract_source'](source, self.authorities)['target_sheets']
         record = next(group['records'][0] for group in groups if group['contract_id'] == '453821_08B')
         values = list(record.values)
@@ -366,7 +368,7 @@ class MigrationRegressionTests(unittest.TestCase):
                             and item['source_value'] == 'People' for item in plan['reviews']))
 
     def test_existing_target_blank_period_uses_ili_receive_date(self):
-        source = ROOT / 'data/2024/Non LaserScan/New Correlation/451252_20A_corr_mfl.xlsm'
+        source = DATA_ROOT / '2024/Non LaserScan/New Correlation/451252_20A_corr_mfl.xlsm'
         record = self.ns['extract_source'](source, self.authorities)['target_sheets'][0]['records'][0]
         values = list(record.values)
         values[record.bindings[2]-1] = None
@@ -417,7 +419,7 @@ class MigrationRegressionTests(unittest.TestCase):
         self.assertTrue({35, 58, 90, 91, 92, 93, 94, 95} <= RECOMPUTED_COLUMNS)
         # This source's raw NDE depth and wall thickness cannot be divided
         # directly; its recorded percentage must be kept as supplied.
-        source = ROOT / 'data/2025/Non-LaserScan/New correlation/451622_20D_corr_mfl.xlsm'
+        source = DATA_ROOT / '2025/Non-LaserScan/New correlation/451622_20D_corr_mfl.xlsm'
         book = load_workbook(source, read_only=True, data_only=True)
         try:
             sheet = book['Excavation Correlation']
@@ -765,7 +767,7 @@ class MigrationRegressionTests(unittest.TestCase):
                          (datetime(2023,1,1),'YEAR_ONLY_PERIOD_JANUARY'))
 
     def test_historical_period_column_is_bound_before_fallback(self):
-        source = ROOT / 'data/2024/Non LaserScan/Kinder Morgan/KMI 2024 Annual Performance_corr_mfl.xlsm'
+        source = DATA_ROOT / '2024/Non LaserScan/Kinder Morgan/KMI 2024 Annual Performance_corr_mfl.xlsm'
         groups = self.ns['extract_source'](source, self.authorities)['target_sheets']
         record = next(record for group in groups for record in group['records'] if record.source_excel_row == 533)
         self.assertEqual(record.bindings[2], 1)
@@ -1170,7 +1172,7 @@ class ProgressTrackerTests(unittest.TestCase):
         self.assertEqual(_file_business_state([{'status': 'PASSED'}, {'status': 'FAILED_VALIDATION'}]), 'Data follow-up')
 
     def test_source_identity_survives_another_laptop_root(self):
-        local = ROOT / 'data' / '2024' / 'Non LaserScan' / 'legacy.xlsm'
+        local = DATA_ROOT / '2024' / 'Non LaserScan' / 'legacy.xlsm'
         other = r'C:\old-laptop\data\2024\Non LaserScan\legacy.xlsm'
         self.assertEqual(_source_key(local), _source_key(other))
 

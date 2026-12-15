@@ -18,8 +18,10 @@ import sys
 from openpyxl import load_workbook
 from openpyxl.utils import get_column_letter
 
+from digdb.source_paths import local_source_path, source_root
 
 root = Path.cwd()
+data_root = source_root(root)
 default_output = root / "discovery_output/non-laserscan"
 if not (default_output / "migration_master_register.xlsx").is_file():
     default_output = root / "discovery_output/optimized_migration"
@@ -47,13 +49,13 @@ years_by_output = {
 expected_sources = {
     str(path.resolve()).casefold()
     for year in years_by_output.get(output.name, (2023, 2024, 2025))
-    for path in (root / "data" / str(year)).rglob("*")
+    for path in (data_root / str(year)).rglob("*")
     if path.is_file() and path.suffix.casefold() in {".xlsx", ".xlsm"}
     and not path.name.startswith("~$")
     and any(part.casefold().replace("-", "").replace(" ", "") == "nonlaserscan"
-            for part in path.relative_to(root / "data").parts[:-1])
+            for part in path.relative_to(data_root).parts[:-1])
 }
-actual_sources = {str(Path(job["source_workbook"]).resolve()).casefold()
+actual_sources = {str(local_source_path(job["source_workbook"], root).resolve()).casefold()
                   for job in jobs if job.get("source_workbook")}
 if not sample_limit and not source_filter and not allow_partial and expected_sources != actual_sources:
     raise AssertionError(f"Source inventory mismatch: missing={expected_sources - actual_sources}, "
@@ -92,7 +94,7 @@ by_source = defaultdict(list)
 for job in jobs:
     source = job.get("source_workbook")
     if source:
-        by_source[source].append(job)
+        by_source[str(local_source_path(source, root))].append(job)
     counts[f"status:{job.get('status')}"] += 1
     if job.get("status") in {"PASSED", "PASSED_WITH_REVIEW"}:
         output_path = job.get("output_workbook")

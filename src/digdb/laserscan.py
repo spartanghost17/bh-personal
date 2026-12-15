@@ -18,6 +18,7 @@ from openpyxl.utils import get_column_letter
 from digdb.laserscan_pdf import (
     KINGSVALE_HOPE_REPORT, PPS_ID, companion_candidates, kingsvale_hope_technology, read_companion_cover,
 )
+from digdb.source_paths import source_root
 
 
 MAPPING_NAME = "LaserScan old vs new correlation mapping.xlsx"
@@ -843,7 +844,7 @@ def run_laserscan(root, *, years, mode, template, certainty, proximity_unit=None
         raise ValueError("Use a positive Excel deadline in seconds")
     if retry_technical and (mode != "excel" or limit is not None or source_workbooks is not None):
         raise ValueError("Technical retries require Excel mode and the full source scope")
-    data_root = root / "data"
+    data_root = source_root(root)
     template = Path(template).resolve()
     mapping_path = root / "migration_input_config" / MAPPING_NAME
     notebook = root / "src" / "notebook" / BASE_NOTEBOOK

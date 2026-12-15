@@ -25,6 +25,7 @@ from backend.audit_reader import open_audit
 from backend.server import iter_records
 from digdb.laserscan import _discover
 from digdb.laserscan_pdf import KINGSVALE_HOPE_REPORT, _read_report, kingsvale_hope_technology
+from digdb.source_paths import local_source_path, source_relative_path, source_root
 
 UNITY_FIELDS = (26, 30, 31, 36, 37, 40, 45, 50, 54, 59, 60, 69, 73, 74, 75)
 FEATURE_KEY_COLUMNS = (14, 15, 23, 26, 30, 36, 37, 39, 40, 47, 48, 51, 54, 59, 60)
@@ -190,7 +191,7 @@ def inspect(job, specs, add_provenance, feature_keys=None):
                 compare("spot-checked audit source addresses", source_row, field["target_row"], col,
                         source_value, field.get("old_value"))
             if document and Path(document).suffix.casefold() == ".pdf":
-                proof = pdf_origins(Path(document)).get(field.get("source_header"))
+                proof = pdf_origins(local_source_path(document, ROOT)).get(field.get("source_header"))
                 recorded = (field.get("old_value"), field.get("source_pdf_page"))
                 compare("PDF origin comparisons", source_row, field["target_row"], col, str(proof), str(recorded))
             add_provenance(job, field)
@@ -216,8 +217,10 @@ def verify(output, register=None, *, check_inventory=False):
         jobs = list(iter_records(read["Contract Register"]))
     finally:
         read.close()
+    for job in jobs:
+        job["source_workbook"] = str(local_source_path(job["source_workbook"], ROOT))
     if check_inventory:
-        expected = set(_discover(ROOT / "data", map(str, range(2021, 2026)), text_key))
+        expected = set(_discover(source_root(ROOT), map(str, range(2021, 2026)), text_key))
         recorded = {Path(job["source_workbook"]).resolve() for job in jobs}
         if expected != recorded:
             missing = sorted(str(path) for path in expected - recorded)
@@ -255,7 +258,8 @@ def verify(output, register=None, *, check_inventory=False):
             field.get("source_pdf_page"), field.get("source_header"), field.get("old_value"),
             field.get("persisted_value"), field.get("reason"),
         ])
-        write_link(provenance, provenance.max_row, 12, document or job["source_workbook"], output)
+        source_path = local_source_path(document or job["source_workbook"], ROOT)
+        write_link(provenance, provenance.max_row, 12, source_path, output)
 
     total = Counter()
     saved_per_contract = Counter(job.get("contract_id") for job in jobs if job.get("output_digest"))
@@ -294,7 +298,7 @@ def verify(output, register=None, *, check_inventory=False):
             if not matched:
                 continue
             left_path, right_path = (Path(job["source_workbook"]) for job in (left, right))
-            left_year, right_year = (path.relative_to(ROOT / "data").parts[0] for path in (left_path, right_path))
+            left_year, right_year = (source_relative_path(path).parts[0] for path in (left_path, right_path))
             repeats.append([contract, left_year, left_path.name, right_year, right_path.name,
                             left["output_rows"], right["output_rows"], matched,
                             ("Same feature keys on every row. Confirm the intended report before release."

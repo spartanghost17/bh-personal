@@ -274,10 +274,29 @@ class RepositoryTests(unittest.TestCase):
         )
 
     def test_source_identity_normalises_year_type_and_filename(self) -> None:
-        identity = source_identity(r"C:\project\data\2023\Non LaserScan\example.xlsm")
-        self.assertEqual(identity["source_year"], "2023")
-        self.assertEqual(identity["source_type"], "Non-LaserScan")
-        self.assertEqual(identity["source_file"], "example.xlsm")
+        for directory in ("data", "data-input"):
+            identity = source_identity(rf"C:\project\{directory}\2023\Non LaserScan\example.xlsm")
+            self.assertEqual(identity["source_year"], "2023")
+            self.assertEqual(identity["source_type"], "Non-LaserScan")
+            self.assertEqual(identity["source_file"], "example.xlsm")
+
+    def test_register_can_open_a_source_moved_to_data_input(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            relative = Path("2024/Non-LaserScan/example.xlsx")
+            original = root / "data-input" / relative
+            original.parent.mkdir(parents=True)
+            Workbook().save(original)
+            register = root / "migration_master_register.xlsx"
+            book = Workbook()
+            book.active.title = "Contract Register"
+            book.active.append(["source_workbook", "contract_id", "status"])
+            book.active.append([str(root / "data" / relative), "TEST_01A", "FAILED_VALIDATION"])
+            book.save(register)
+            with patch("backend.server.PROJECT_ROOT", root):
+                repository = MigrationRepository(register)
+                self.assertTrue(repository.job("0")["source_exists"])
+                self.assertEqual(repository.job_detail("0")["sourceSheets"], ["Sheet"])
 
     def test_compact_filename_is_readable_bounded_and_collision_resistant(self) -> None:
         first = compact_filename("453821_CRC_corr_mfl Stage 1 Updated with HydroForm (8 contracts)", "job")

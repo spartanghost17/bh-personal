@@ -18,6 +18,7 @@ from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
 from analyze_migration_gaps import records, style
+from digdb.source_paths import local_source_path
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -144,7 +145,7 @@ def build(register, output):
             if fields is None or not required.issubset(next(fields.values, ())):
                 totals["Jobs with incomplete audit"] += 1
                 continue
-            source_paths.add(Path(job["source_workbook"]))
+            source_paths.add(local_source_path(job["source_workbook"], ROOT))
             totals["Migrated workbooks reviewed"] += 1
             issues = defaultdict(list)
             for tab in ("Review Items", "Validation Failures"):

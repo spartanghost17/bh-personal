@@ -40,6 +40,8 @@ from openpyxl.cell import WriteOnlyCell
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
+from digdb.source_paths import local_source_path, source_relative_path, source_root
+
 if __package__:
     from .audit_reader import open_audit
 else:
@@ -51,9 +53,8 @@ PROJECT_ROOT = VISUALISATION_ROOT.parent
 
 
 def _source_key(path: str | Path) -> str:
-    text = str(path).replace("\\", "/").casefold()
-    match = re.search(r"/data/(20\d{2}/.+)$", text)
-    return match.group(1) if match else text
+    relative = source_relative_path(path)
+    return relative.as_posix().casefold() if relative is not None else str(path).replace("\\", "/").casefold()
 
 
 def _is_emat_folder(name: str) -> bool:
@@ -68,7 +69,7 @@ def latest_complete_register(project_root: Path, explicit_root: str | None = Non
     canonical = output / "non-laserscan" / "migration_master_register.xlsx"
     if canonical.is_file() and batch_finished(canonical):
         return canonical
-    data_root = project_root / "data"
+    data_root = source_root(project_root)
     expected = {
         _source_key(path)
         for year in (2023, 2024, 2025)
@@ -338,26 +339,20 @@ def source_identity(value: Any) -> dict[str, str | None]:
     path = safe_path(value)
     if path is None:
         return {"source_year": None, "source_type": None, "source_file": None}
-    parts = list(path.parts)
+    relative = source_relative_path(path)
     year: str | None = None
     source_type: str | None = None
-    for index, part in enumerate(parts):
-        if part.casefold() != "data" or index + 2 >= len(parts):
-            continue
-        candidate_year = parts[index + 1]
-        if re.fullmatch(r"20\d{2}", candidate_year):
-            year = candidate_year
-            raw_type = parts[index + 2]
-            key = re.sub(r"[^a-z]+", " ", raw_type.casefold()).strip()
-            if "non" in key.split() and "laser" in key:
-                source_type = "Non-LaserScan"
-            elif "laser" in key and "digcom" in key:
-                source_type = "LaserScan - DigCom"
-            elif "laser" in key:
-                source_type = "LaserScan"
-            else:
-                source_type = raw_type
-            break
+    if relative:
+        year, raw_type, *_ = relative.parts
+        key = re.sub(r"[^a-z]+", " ", raw_type.casefold()).strip()
+        if "non" in key.split() and "laser" in key:
+            source_type = "Non-LaserScan"
+        elif "laser" in key and "digcom" in key:
+            source_type = "LaserScan - DigCom"
+        elif "laser" in key:
+            source_type = "LaserScan"
+        else:
+            source_type = raw_type
     return {"source_year": year, "source_type": source_type, "source_file": path.name}
 
 
@@ -633,6 +628,8 @@ class MigrationRepository:
 
             for index, job in enumerate(jobs):
                 job["job_id"] = str(index)
+                if original := job.get("source_workbook"):
+                    job["source_workbook"] = str(local_source_path(original, PROJECT_ROOT))
                 job.update(source_identity(job.get("source_workbook")))
                 job["source_exists"] = bool((path := safe_path(job.get("source_workbook"))) and path.is_file())
                 job["output_exists"] = bool((path := safe_path(job.get("output_workbook"))) and path.is_file())
@@ -770,8 +767,7 @@ class MigrationRepository:
             "sourceNotes": [skip_reason] if skip_reason else [],
             "sourceColumnHeaders": {},
         }
-        if source_path and source_path.is_relative_to(PROJECT_ROOT / "data"):
-            relative = source_path.relative_to(PROJECT_ROOT / "data")
+        if source_path and (relative := source_relative_path(source_path)):
             if audit_path:
                 scan_path = audit_path.parent.parent / "source_scan.json"
             else:
@@ -1490,7 +1486,7 @@ class MigrationRepository:
         if staged_laserscan is not None and staged_laserscan.is_file():
             review = load_workbook(staged_laserscan, read_only=True)
             try:
-                original = Path(review["Source and rules"]["B2"].value)
+                original = local_source_path(review["Source and rules"]["B2"].value, PROJECT_ROOT)
             finally:
                 review.close()
             prefix = staging / "laserscan" / "review-items" / "2021"
