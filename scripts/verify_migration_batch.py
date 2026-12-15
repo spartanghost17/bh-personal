@@ -40,9 +40,13 @@ if sample_limit:
 if source_filter:
     jobs = [job for job in jobs if source_filter in str(job.get("source_workbook") or "").casefold()]
 
+years_by_output = {
+    "non-laserscan": range(2021, 2026),
+    "non_laserscan_2021_2022_excel": (2021, 2022),
+}
 expected_sources = {
     str(path.resolve()).casefold()
-    for year in (range(2021, 2026) if output.name == "non-laserscan" else (2023, 2024, 2025))
+    for year in years_by_output.get(output.name, (2023, 2024, 2025))
     for path in (root / "data" / str(year)).rglob("*")
     if path.is_file() and path.suffix.casefold() in {".xlsx", ".xlsm"}
     and not path.name.startswith("~$")

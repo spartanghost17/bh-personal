@@ -551,6 +551,12 @@ class MigrationRegressionTests(unittest.TestCase):
             if audit['old_value'] not in (None, ''):
                 self.assertAlmostEqual(plan['writes'][(6, target)]['value'], float(audit['old_value']) * 25.4)
 
+    def test_archived_corrosion_labels_use_approved_feature_mapping(self):
+        for value, location in (('EXT CORROSION', 'External'), ('INT CORROSION', 'Internal')):
+            with self.subTest(value=value):
+                rule = self.ns['feature_components'](value, 'nde', self.authorities)
+                self.assertEqual((rule['primary'], rule['location']), ('Metal Loss', location))
+
     def test_hidden_rows_and_blank_gaps_are_not_dropped(self):
         base = self.stage['contracts']['452055_26B'][0]
         with tempfile.TemporaryDirectory(dir=ROOT) as folder:
@@ -575,6 +581,68 @@ class MigrationRegressionTests(unittest.TestCase):
             self.assertEqual([r.source_excel_row for r in stage['contracts'][base.contract_id]], [300])
             self.assertTrue(any(r['source_row'] == 5 and r['reason'] == 'HIDDEN_OR_FILTERED_ROW_EXCLUDED'
                                 for r in stage['rejected']))
+
+    def test_missing_pps_features_are_grouped_across_legacy_tabs(self):
+        base = self.stage['contracts']['452055_26B'][0]
+        values = list(base.values)
+        values[base.bindings[9] - 1] = None
+        values[base.bindings[26] - 1] = 0.25
+        unit_col = self.ns['one_column'](base.headers, 'Metric or Imperial')
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'Archive.xlsx'
+            book = Workbook()
+            book.remove(book.active)
+            for name, units in (('No Contract Number', None), ('No Contract No.', 'Imperial')):
+                sheet = book.create_sheet(name)
+                sheet.append(base.headers)
+                values[unit_col - 1] = units
+                sheet.append(values)
+                sheet.cell(3, len(base.headers), 'Summary note')
+                if units is None:
+                    sheet.cell(4, base.bindings[36], 1.25)
+            book.save(path)
+            book.close()
+            with patch.dict(self.ns, {'infer_source_year': lambda _: 2021}):
+                stage = self.ns['extract_source'](path, self.authorities)
+        self.assertEqual(list(stage['contracts']), [''])
+        records = stage['contracts']['']
+        self.assertEqual([(r.source_sheet, r.source_excel_row) for r in records],
+                         [('No Contract Number', 2), ('No Contract Number', 4), ('No Contract No.', 2)])
+        self.assertEqual([r['reason'] for r in stage['rejected']], ['NO_RECORD_EVIDENCE'] * 2)
+        plan = self.ns['plan_contract'](records, self.authorities)
+        self.assertIsNone(plan['writes'][6, 9]['value'])
+        self.assertIsNone(plan['writes'][7, 9]['value'])
+        self.assertIsNone(plan['writes'][8, 9]['value'])
+        self.assertIsNone(plan['writes'][6, 26]['value'])
+        self.assertIsNone(plan['writes'][7, 36]['value'])
+        self.assertAlmostEqual(plan['writes'][8, 26]['value'], 6.35)
+        self.assertTrue(any(item['issue_code'] == 'SOURCE_UNIT_REVIEW_REQUIRED'
+                            and item['target_col'] == 26 and item['source_value'] == 0.25
+                            for item in plan['reviews']))
+
+    def test_unlabelled_legacy_units_can_follow_a_matching_adjacent_dig(self):
+        base = self.stage['contracts']['452055_26B'][0]
+        unit_col = self.ns['one_column'](base.headers, 'Metric or Imperial')
+        values = list(base.values)
+        for col, value in {5: 'Client', 6: 'Line A', 7: 'Launch to Receive', 10: 10,
+                           13: datetime(2021, 2, 25), 26: 0.563, 38: 1830, 50: 0.562}.items():
+            values[base.bindings[col]-1] = value
+        values[base.bindings[9]-1] = None
+        values[unit_col-1] = None
+        blank = replace(base, values=tuple(values), source_excel_row=6, contract_id='')
+        values[unit_col-1] = 'Imperial'
+        imperial = replace(blank, values=tuple(values), source_excel_row=5)
+        plan = self.ns['plan_contract']([blank, imperial], self.authorities)
+        self.assertAlmostEqual(plan['writes'][6, 26]['value'], 14.3002)
+        note = next(item for item in plan['reviews'] if item['issue_code'] == 'SOURCE_UNIT_INFERRED_FROM_SAME_DIG')
+        unit_address = self.ns['get_column_letter'](unit_col) + '5'
+        self.assertIn(f'{blank.source_sheet}!{unit_address}', note['reason'])
+        self.assertIsNone(plan['writes'][6, 9]['value'])
+
+        values[unit_col-1] = 'Metric'
+        metric = replace(blank, values=tuple(values), source_excel_row=7)
+        ambiguous = self.ns['plan_contract']([blank, imperial, metric], self.authorities)
+        self.assertIsNone(ambiguous['writes'][6, 26]['value'])
 
     def test_hidden_row_control_changes_checkpoint_fingerprint(self):
         included = self.ns['fingerprint'](self.ns['PILOT_SOURCE'])
@@ -796,11 +864,15 @@ class MigrationRegressionTests(unittest.TestCase):
         plan = self.ns['plan_contract']([replace(base, values=tuple(values))], self.authorities)
         self.assertIsNone(plan['writes'][(6, 12)]['value'])
         self.assertFalse(any(item.get('target_col') == 12 for item in plan['reviews']))
-        for value in ('6/30/22','01/02/2023','not a date'):
+        for value in ('6/30/22','01/02/2023','01.02.2023','7 to 9 March 2016','not a date'):
             with self.assertRaises(self.ns['MigrationFailure']):
                 self.ns['transform_value']('nde_report_date',value,'NDE Report Date',{}, {})
         for value in ('6/30/2022','30/6/2022','2022-06-30','2022/06/30','30-Jun-2022'):
             self.assertEqual(self.ns['transform_value']('nde_report_date',value,'NDE Report Date',{}, {})[0],datetime(2022,6,30))
+        for value, expected in (('03 March 2018', datetime(2018, 3, 3)),
+                                ('11.11.2020', datetime(2020, 11, 11)),
+                                ("'August 5, 2020 9:23 AM", datetime(2020, 8, 5, 9, 23))):
+            self.assertEqual(self.ns['parse_explicit_date'](value), expected)
 
     def test_numeric_validation_preserves_sign_and_decimal(self):
         self.assertFalse(self.ns['same_value'](-1, 1))
