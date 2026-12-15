@@ -43,6 +43,29 @@ def unchanged_ili_carryforwards(values: dict[int, Any]) -> dict[int, tuple[int, 
     return carried
 
 
+def depth_consistency_issues(cell, number):
+    """Apply the reviewed depth exceptions to the canonical correlation columns."""
+    ili_depth_optional = _key(cell(41)) in {"nothing reported", "girth weld anomaly"}
+    if all(cell(col) in (None, "") for col in (30, 31, 54)):
+        for col in ((30, 31) if ili_depth_optional else (30, 31, 54)):
+            yield col, "At least one NDE depth percentage or ILI reported depth is required"
+
+    for col in (30, 31, 54, 73):
+        raw = cell(col)
+        if raw in (None, "") and (col != 73 or ili_depth_optional):
+            continue
+        value = number(raw)
+        zero_allowed = (col in (30, 31) and _key(cell(18)) == "nothing found"
+                        or col in (54, 73) and ili_depth_optional
+                        or col == 73 and str(cell(84) or "").startswith(("FP ", "FN ")))
+        if value is None:
+            yield col, "This depth needs a numeric value"
+        elif col != 73 and value > 100:
+            yield col, "Depth percentage must be at most 100%"
+        elif value < 0 or value == 0 and not zero_allowed:
+            yield col, "Depth must be positive for this feature classification"
+
+
 def _clean(value: Any) -> str:
     return re.sub(r"\s+", " ", str(value or "").replace("\n", " ").strip())
 
@@ -520,17 +543,9 @@ def _worker(job_path: Path) -> None:  # pragma: no cover - exercised with deskto
 
         allowed = {-1, 0, 1}
         for row in rows:
-            depths = [number(get(row, column)) for column in (30, 31, 54)]
-            if all(value is None for value in depths):
-                for column in (30, 31, 54):
-                    issue(row, column, "At least one initial/reassessed NDE depth or ILI reported depth is required")
-            for column, value in zip((30, 31, 54), depths):
-                if get(row, column) not in (None, "") and (
-                    value is None or value > 100 or
-                    (value < 0 if column in (30, 31) and get(row, 18) == "Nothing Found" else value <= 0)
-                ):
-                    issue(row, column, "Depth must be positive and at most 100 percent; NDE zero is allowed for Nothing Found")
-            for column, label in ((73, "ILI Final Peak Depth"), (74, "Peak LENGTH Reassessed"), (75, "Peak WIDTH Reassessed")):
+            for column, reason in depth_consistency_issues(lambda col: get(row, col), number):
+                issue(row, column, reason)
+            for column, label in ((74, "Peak LENGTH Reassessed"), (75, "Peak WIDTH Reassessed")):
                 value = number(get(row, column))
                 zero_allowed = get(row, 41) == "nothing_reported" or str(get(row, 84) or "").startswith(("FP ", "FN "))
                 if value is None or (value < 0 if zero_allowed else value <= 0):

@@ -183,8 +183,8 @@ DATE_FALLBACK_CODES = {
 PERFORMANCE_PREREQUISITES = {
     "pod_i": [30, 35, 36, 37, 10, 52],
     "pod": [31, 35, 36, 37, 10, 52],
-    "poi_i": [18, 19, 28, 41, 42, 51],
-    "poi": [18, 19, 28, 41, 42, 70],
+    "poi_i": [18, 28, 41, 51],
+    "poi": [18, 28, 41, 70],
     "pos_i": [30, 54, 52, 53, 35],
     "pos": [31, 73, 52, 53, 35],
 }
@@ -393,6 +393,8 @@ def source_type_slug(value: Any) -> str:
 def performance_related_columns(evidence: dict[str, Any]) -> list[int]:
     field = str(evidence.get("field") or "")
     reason = str(evidence.get("reason") or "")
+    if reason.startswith("Feature input missing or unapproved:"):
+        return [column for alias, column in (("R", 18), ("AO", 41)) if re.search(rf"\b{alias}\b", reason)]
     columns = list(PERFORMANCE_PREREQUISITES.get(field, []))
     for token in re.findall(r"\b(?:AD|AE|AI|AJ|AK|AZ|BR|CB|CC|CD|CF|H|J|Z)\b", reason):
         column = 0
@@ -484,7 +486,7 @@ class RegisterCache:
 class EmmaFindingsWriter:
     """Write the package's styled reports with bounded memory."""
 
-    def __init__(self, jobs: list[dict[str, Any]]) -> None:
+    def __init__(self, jobs: list[dict[str, Any]], *, include_manual_review: bool = False) -> None:
         self.workbook = Workbook(write_only=True)
         self.header_font = Font(bold=True, color="FFFFFF")
         self.header_fill = PatternFill("solid", fgColor="1F4E78")
@@ -518,17 +520,28 @@ class EmmaFindingsWriter:
         headers = ("Outcome", "Year", "Type", "Original file", "Contract", "Migration status", "Source rows",
                    "Migrated rows", "Review items", "Primary failure", "Source note")
         summary = self._sheet("File Summary", headers)
+        manual = None
+        manual_count = 0
         for job in jobs:
             outcome = outcome_category(job.get("status"))
             source_note = job.get("source_worksheets") if outcome == "Skipped" else job.get("source_review_note")
-            summary.append([
-                self._cell(summary, outcome, self.outcome_fills.get(outcome)), job.get("source_year"),
-                job.get("source_type"), export_cell(job.get("source_file")), export_cell(job.get("contract_id")),
+            values = [job.get("source_year"), job.get("source_type"),
+                export_cell(job.get("source_file")), export_cell(job.get("contract_id")),
                 job.get("status"), job.get("source_rows"), job.get("output_rows"), job.get("review_count"),
-                job.get("effective_failure_code") or job.get("failure_code"),
-                self._cell(summary, source_note),
-            ])
+                job.get("effective_failure_code") or job.get("failure_code")]
+            fill = self.outcome_fills.get(outcome)
+            summary.append([self._cell(summary, outcome, fill), *values, self._cell(summary, source_note)])
+            if (include_manual_review and outcome in {"Review items", "Validation gaps"}
+                    and str(job.get("source_year")) in {"2023", "2024", "2025"}
+                    and source_type_slug(job.get("source_type")) == "non-laserscan"):
+                if manual is None:
+                    manual = self._sheet("Manual Review 2023-2025", headers)
+                    guide.append(["Manual Review 2023-2025", "Non-LaserScan contracts with review items or validation gaps."])
+                manual.append([self._cell(manual, outcome, fill), *values, self._cell(manual, source_note)])
+                manual_count += 1
         summary.auto_filter.ref = f"A1:K{len(jobs) + 1}"
+        if manual is not None:
+            manual.auto_filter.ref = f"A1:K{manual_count + 1}"
         self.findings = self._sheet("Findings", EXPORT_COLUMNS)
         self.finding_count = 0
         self.finding_part = 1
@@ -1395,7 +1408,7 @@ class MigrationRepository:
             overlap_notes = emat.source_overlap_notes()
             jobs.extend({**job, "source_type": "LaserScan", "source_review_note": overlap_notes.get(
                 str(safe_path(job.get("source_workbook"))).casefold())} for job in emat.jobs())
-        combined = EmmaFindingsWriter(jobs)
+        combined = EmmaFindingsWriter(jobs, include_manual_review=True)
         source_groups: dict[tuple[str, str, str, str], set[str]] = {}
         source_limits: dict[tuple[str, str, str, str, str], int] = {}
         for job in jobs:

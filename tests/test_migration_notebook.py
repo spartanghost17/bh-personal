@@ -134,6 +134,24 @@ class MigrationRegressionTests(unittest.TestCase):
         self.assertTrue(all({record.contract_id for record in group['records']} ==
                             {group['contract_id']} for group in groups))
 
+    def test_reviewed_performance_uses_only_valid_flags_from_opted_in_sources(self):
+        source = ROOT / 'data/2024/Non LaserScan/New Correlation/451252_20A_corr_mfl.xlsm'
+        record = self.ns['extract_source'](source, self.authorities)['target_sheets'][0]['records'][0]
+        values = list(record.values)
+        for col, value in {90: -1, 91: 0, 92: 1, 93: 'unreviewed', 94: True, 95: None}.items():
+            values[record.bindings[col]-1] = value
+        record = replace(record, values=tuple(values))
+        default = self.ns['plan_target_schema']([record], self.authorities)
+        self.assertEqual(default['reviewed_performance'], {})
+        with patch.dict(self.ns, {'REVIEWED_SOURCE_PERFORMANCE': {(source.name, record.contract_id)}}):
+            plan = self.ns['plan_target_schema']([record], self.authorities)
+        reviewed = plan['reviewed_performance']
+        self.assertEqual({key: entry['value'] for key, entry in reviewed.items()}, {(6, 90): -1, (6, 91): 0, (6, 92): 1})
+        matrix = {6: [None]*95}
+        writes, evidence, _ = self.ns['performance_from_matrix'](matrix, 1, reviewed)
+        self.assertEqual({w['target_col']: w['value'] for w in writes}, {90: -1, 91: 0, 92: 1})
+        self.assertIn('Excavation Correlation!', evidence[2]['reason'])
+
     def test_target_schema_general_format_clock_fraction_feeds_orientation_button(self):
         source = ROOT / 'data/2024/Non LaserScan/New Correlation/451252_20A_corr_mfl.xlsm'
         record = self.ns['extract_source'](source, self.authorities)['target_sheets'][0]['records'][0]
@@ -451,6 +469,20 @@ class MigrationRegressionTests(unittest.TestCase):
         self.assertIn(b'macro="[0]!Sheet1.CheckConsistency"', sheet_xml)
         self.assertIn(b'<x:FmlaMacro>[0]!Sheet1.CheckConsistency</x:FmlaMacro>', button_xml)
 
+    def test_template_check_allows_blank_or_zero_ili_depth_for_reviewed_feature_types(self):
+        values = [None] * 95
+        for col, value in {30: 22, 54: 0, 74: 40, 75: 12, **dict.fromkeys(range(90, 96), 1)}.items():
+            values[col-1] = value
+        check = self.ns['template_check_issues']
+        for feature in ('nothing_reported', 'Girth Weld Anomaly', 'Metal Loss'):
+            for initial, final in ((0, None), (None, 0), (-1, -1)):
+                with self.subTest(feature=feature, initial=initial, final=final):
+                    values[40], values[53], values[72] = feature, initial, final
+                    expected = {54, 73} if initial == -1 or (feature == 'Metal Loss' and initial == 0) else set()
+                    if feature == 'Metal Loss' and final == 0:
+                        expected = {73}
+                    self.assertEqual({issue['target_col'] for issue in check({6: values}, [6])}, expected)
+
     def test_legacy_peak_pof_requires_same_record_and_missing_calculation_inputs(self):
         base = self.stage['contracts']['452055_26B'][0]
         self.assertEqual(base.bindings[35],31)
@@ -756,9 +788,15 @@ class MigrationRegressionTests(unittest.TestCase):
         secondary = next(item for item in plan['audit'] if item['target_col'] == 85)
         self.assertEqual((secondary['source_column'], secondary['old_value']),
                          (record.bindings[84], 'MECH - LOC'))
+        self.assertFalse(any(item['issue_code'] == 'RCA_DECOMPOSED_FROM_SOURCE' for item in plan['reviews']))
+        values[record.bindings[84]-1] = 'UNK NDE (Growth)'
+        plan = self.ns['plan_contract']([replace(record, values=tuple(values))], self.authorities)
+        self.assertEqual([plan['writes'][(6, col)]['value'] for col in (84, 85)], ['UNK NDE', 'GROWTH'])
+        self.assertFalse(any(item['issue_code'] == 'RCA_DECOMPOSED_FROM_SOURCE' for item in plan['reviews']))
         values[record.bindings[84]-1] = 'FN - B. SPEC - LOC'
         plan = self.ns['plan_contract']([replace(record, values=tuple(values))], self.authorities)
         self.assertEqual([plan['writes'][(6, col)]['value'] for col in (84, 85)], ['FN - B. SPEC', 'LOC'])
+        self.assertTrue(any(item['issue_code'] == 'RCA_DECOMPOSED_FROM_SOURCE' for item in plan['reviews']))
         values[record.bindings[84]-1] = 'FP - ILI>=10 (ML falsely reported in dent)'
         plan = self.ns['plan_contract']([replace(record, values=tuple(values))], self.authorities)
         self.assertIsNone(plan['writes'][(6, 84)]['value'])
@@ -794,7 +832,7 @@ class MigrationRegressionTests(unittest.TestCase):
         specs = [item for item in self.ns['load_pod_specs']()
                  if item['section'] == 'MFL4 AUTO Specs 6-30 in']
         self.assertTrue(specs)
-        self.assertTrue(all(item['band'] == (6, 56) and item['band_label_conflict']
+        self.assertTrue(all(item['band'] == (6, 30) and item['band_label_conflict']
                             and item['band_override_applied'] for item in specs))
         shr_plus = [item for item in self.ns['load_pod_specs']()
                     if item['section'] == 'MFL SHR+ MANUAL Specs 6-56 in']
@@ -809,11 +847,12 @@ class MigrationRegressionTests(unittest.TestCase):
                            31: 20, 35: 'PT', 52: 'MFL - HR', 53: 'Auto'}.items():
             values[col-1] = value
         self.assertEqual(self.ns['minimum_depth'](values, 20, 'ML'), 13)
-        self.assertIn('6-30', self.ns['spec_band_review'](values))
+        self.assertIsNone(self.ns['spec_band_review'](values))
         values[9] = 20
         self.assertIsNone(self.ns['spec_band_review'](values))
         values[9] = 36
-        self.assertIn('12-56', self.ns['spec_band_review'](values))
+        self.assertIsNone(self.ns['spec_band_review'](values))
+        self.assertIsNone(self.ns['minimum_depth'](values, 20, 'ML'))
 
     def test_year_only_uses_reviewable_january_and_blank_uses_ili_receive_month(self):
         fallback=datetime(2024,3,29)

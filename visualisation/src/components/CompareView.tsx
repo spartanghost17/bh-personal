@@ -125,8 +125,8 @@ const PERFORMANCE_HELP: Record<string, string> = {
 const PERFORMANCE_RULES: Record<string, string> = {
   pod_i: 'Initial POD needs the initial NDE peak depth, NDE POF category, NDE peak length and width, pipeline diameter, and specification type. Those inputs select the applicable detection threshold.',
   pod: 'Reassessed POD uses the reassessed NDE peak depth together with the NDE POF category, peak dimensions, pipeline diameter, and specification type to select the applicable detection threshold.',
-  poi_i: 'Initial POI compares the NDE feature type, association and ID/OD location with the initial ILI feature type, association and ID/OD location.',
-  poi: 'Reassessed POI compares the NDE feature type, association and ID/OD location with the reassessed ILI feature type, association and ID/OD location.',
+  poi_i: 'Initial POI compares NDE and reported ILI feature type, ID/OD location, and associations. Two blank association fields count as a match.',
+  poi: 'Reassessed POI compares NDE and reassessed ILI feature type, ID/OD location, and associations. Two blank association fields count as a match.',
   pos_i: 'Initial POS compares initial NDE depth with initial ILI depth using the selected specification type, sizing mode and certainty.',
   pos: 'Reassessed POS compares reassessed NDE depth with final ILI depth using the selected specification type, sizing mode and certainty.',
 }
@@ -239,11 +239,14 @@ function performanceReason(evidence: PerformanceEvidence) {
 function performanceRelatedColumns(evidence?: PerformanceEvidence) {
   if (!evidence?.field) return []
   const reason = performanceReason(evidence)
+  if (reason.startsWith('Feature input missing or unapproved:')) {
+    return (reason.match(/\b(?:R|AO)\b/g) ?? []).map(columnToNumber)
+  }
   const prerequisiteColumns: Record<string, number[]> = {
     pod_i: [30, 35, 36, 37, 10, 52],
     pod: [31, 35, 36, 37, 10, 52],
-    poi_i: [18, 19, 28, 41, 42, 51],
-    poi: [18, 19, 28, 41, 42, 70],
+    poi_i: [18, 28, 41, 51],
+    poi: [18, 28, 41, 70],
     pos_i: [30, 54, 52, 53, 35],
     pos: [31, 73, 52, 53, 35],
   }

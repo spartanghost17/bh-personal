@@ -12,12 +12,35 @@ from zipfile import ZipFile
 
 from openpyxl import Workbook, load_workbook
 
-from backend.server import MigrationRepository, bounded_migration_folder_name, compact_filename, effective_failure_code, emat_repository, latest_complete_register, latest_emat_register, outcome_category, parse_json_cell, row_dicts, source_identity
+from backend.server import EmmaFindingsWriter, MigrationRepository, bounded_migration_folder_name, compact_filename, effective_failure_code, emat_repository, latest_complete_register, latest_emat_register, outcome_category, parse_json_cell, performance_related_columns, row_dicts, source_identity
 from backend.audit_reader import open_audit
 from backend.server import laser_audit_row
 
 
 class RepositoryTests(unittest.TestCase):
+    def test_manual_review_tab_scopes_non_laserscan_review_and_validation_jobs(self) -> None:
+        jobs = [
+            dict(contract_id=contract, source_year=year, source_type=kind, status=status)
+            for contract, year, kind, status in (
+                ("archive", 2021, "Non-LaserScan", "FAILED_VALIDATION"),
+                ("review", 2023, "Non-LaserScan", "PASSED_WITH_REVIEW"),
+                ("validation", 2025, "Non-LaserScan", "FAILED_VALIDATION"),
+                ("conversion", 2024, "Non-LaserScan", "FAILED_TECHNICAL"),
+                ("clean", 2024, "Non-LaserScan", "PASSED"),
+                ("laser", 2024, "LaserScan", "FAILED_VALIDATION"),
+            )
+        ]
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder) / "handoff.xlsx"
+            EmmaFindingsWriter(jobs, include_manual_review=True).save(output)
+            workbook = load_workbook(output, read_only=True)
+            try:
+                self.assertEqual(len(row_dicts(workbook["File Summary"])), len(jobs))
+                rows = row_dicts(workbook["Manual Review 2023-2025"])
+                self.assertEqual([row["Contract"] for row in rows], ["review", "validation"])
+            finally:
+                workbook.close()
+
     def test_archive_package_keeps_held_source_reason_when_paths_are_long(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -381,12 +404,15 @@ class RepositoryTests(unittest.TestCase):
             filename, body = repository.job_findings_csv("0")
             rows = list(csv.DictReader(io.StringIO(body.decode("utf-8-sig"))))
             self.assertEqual(filename, "TEST_01A_migration_findings.csv")
-            self.assertEqual(rows[0]["Missing input aliases"], "S, AB")
-            self.assertEqual(rows[0]["Missing input names"], "Feature Associations; ID/OD location")
-            self.assertEqual(rows[0]["Original cell(s)"], "Excavation Correlation!row 5 (target S is derived; no one-to-one source column); Excavation Correlation!T5")
+            self.assertEqual(rows[0]["Missing input aliases"], "AB")
+            self.assertEqual(rows[0]["Missing input names"], "ID/OD location")
+            self.assertEqual(rows[0]["Original cell(s)"], "Excavation Correlation!T5")
             self.assertEqual(rows[0]["Original row"], "5")
-            self.assertEqual(rows[0]["Original column alias"], "— (target S derived); T")
-            self.assertEqual(rows[0]["Original column name"], "No one-to-one legacy column for Feature Associations; INT/EXT")
+            self.assertEqual(rows[0]["Original column alias"], "T")
+            self.assertEqual(rows[0]["Original column name"], "INT/EXT")
+            self.assertEqual(performance_related_columns({
+                "field": "poi_i", "reason": "Feature input missing or unapproved: AO ILI Defect Type",
+            }), [41])
             date_review = next(row for row in rows if row["Finding code"] == "PERIOD_INFERRED_FROM_ILI_RECEIVE_DATE")
             self.assertEqual(date_review["Original cell(s)"], "Excavation Correlation!A5; Excavation Correlation!J5")
             self.assertEqual(date_review["Original value(s)"], "A = 2023; J = 2023-05-01T00:00:00")
@@ -408,7 +434,7 @@ class RepositoryTests(unittest.TestCase):
             headers = {cell.value: cell.column for cell in findings[1]}
             self.assertEqual(len(findings.tables), 0)
             self.assertEqual(findings.auto_filter.ref, findings.dimensions)
-            self.assertIn("target S is derived", findings.cell(2, headers["Original cell(s)"]).value)
+            self.assertEqual(findings.cell(2, headers["Original cell(s)"]).value, "Excavation Correlation!T5")
             self.assertEqual(findings.cell(2, headers["Finding code"]).fill.fgColor.rgb, "00FFC7CE")
 
             emma_root = repository.build_emma_review_tree(root / "emma-review")
