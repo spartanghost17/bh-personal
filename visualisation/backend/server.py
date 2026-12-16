@@ -1600,13 +1600,20 @@ class MigrationRepository:
             workbook.close()
 
 
-def build_latest_emma_review(project_root: Path, *, register: Path | None = None) -> Path:
+def build_latest_emma_review(
+    project_root: Path, *, register: Path | None = None, laser_register: Path | None = None,
+) -> Path:
     """Package the saved Non-LaserScan and LaserScan batches side by side."""
     nonlaser = register or latest_complete_register(project_root)
     if not nonlaser.is_file():
         raise FileNotFoundError(f"Non-LaserScan migration register missing: {nonlaser}")
-    laser = latest_emat_register(project_root)
-    emat = MigrationRepository(laser) if laser.is_file() else None
+    laser = laser_register if laser_register is not None else latest_emat_register(project_root)
+    laser_available = laser.is_file()
+    if laser_register is not None and not laser_available:
+        raise FileNotFoundError(f"LaserScan migration register missing: {laser}")
+    if laser_available and laser.samefile(nonlaser):
+        raise ValueError(f"Use different registers for Non-LaserScan and LaserScan: {laser}")
+    emat = MigrationRepository(laser) if laser_available else None
     return MigrationRepository(nonlaser).build_emma_review_tree(
         project_root / "discovery_output" / "emma-review", emat=emat,
         staged_laserscan=emat.staged_laserscan_path if emat else None,

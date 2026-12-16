@@ -12,7 +12,7 @@ from zipfile import ZipFile
 
 from openpyxl import Workbook, load_workbook
 
-from backend.server import EmmaFindingsWriter, MigrationRepository, bounded_migration_folder_name, compact_filename, effective_failure_code, emat_repository, latest_complete_register, latest_emat_register, outcome_category, parse_json_cell, performance_related_columns, row_dicts, source_identity
+from backend.server import EmmaFindingsWriter, MigrationRepository, bounded_migration_folder_name, build_latest_emma_review, compact_filename, effective_failure_code, emat_repository, latest_complete_register, latest_emat_register, outcome_category, parse_json_cell, performance_related_columns, row_dicts, source_identity
 from backend.audit_reader import open_audit
 from backend.server import laser_audit_row
 
@@ -234,7 +234,15 @@ class RepositoryTests(unittest.TestCase):
                 repositories.append(MigrationRepository(register))
             self.assertEqual(latest_complete_register(root), repositories[0].register_path)
             self.assertEqual(latest_emat_register(root), repositories[1].register_path)
-            review = repositories[0].build_emma_review_tree(root / "emma-review", emat=repositories[1])
+            selected_laser = root / "custom-laserscan/migration_master_register.xlsx"
+            selected_laser.parent.mkdir()
+            repositories[1].register_path.rename(selected_laser)
+            with self.assertRaisesRegex(FileNotFoundError, "LaserScan migration register missing"):
+                build_latest_emma_review(root, register=repositories[0].register_path,
+                                         laser_register=repositories[1].register_path)
+            self.assertFalse((root / "discovery_output/emma-review").exists())
+            review = build_latest_emma_review(root, register=repositories[0].register_path,
+                                              laser_register=selected_laser)
             for kind, contract in (("non-laserscan", "TEST_01A"), ("laserscan", "TEST_01B")):
                 case = review / kind / "no-findings" / "2023" / "mixed" / contract
                 self.assertTrue((case / "mixed.xlsm").is_file())
