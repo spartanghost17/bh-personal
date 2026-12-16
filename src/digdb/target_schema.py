@@ -44,15 +44,11 @@ def unchanged_ili_carryforwards(values: dict[int, Any]) -> dict[int, tuple[int, 
 
 
 def depth_consistency_issues(cell, number):
-    """Apply the reviewed depth exceptions to the canonical correlation columns."""
+    """Validate provided depths. Performance rules report any depth they require."""
     ili_depth_optional = _key(cell(41)) in {"nothing reported", "girth weld anomaly"}
-    if all(cell(col) in (None, "") for col in (30, 31, 54)):
-        for col in ((30, 31) if ili_depth_optional else (30, 31, 54)):
-            yield col, "At least one NDE depth percentage or ILI reported depth is required"
-
     for col in (30, 31, 54, 73):
         raw = cell(col)
-        if raw in (None, "") and (col != 73 or ili_depth_optional):
+        if raw in (None, ""):
             continue
         value = number(raw)
         zero_allowed = (col in (30, 31) and _key(cell(18)) == "nothing found"
@@ -64,6 +60,18 @@ def depth_consistency_issues(cell, number):
             yield col, "Depth percentage must be at most 100%"
         elif value < 0 or value == 0 and not zero_allowed:
             yield col, "Depth must be positive for this feature classification"
+
+
+def reassessed_dimension_issues(cell, number):
+    """Validate dimensions that were supplied for the reassessment."""
+    zero_allowed = _key(cell(41)) == "nothing reported" or str(cell(84) or "").startswith(("FP ", "FN "))
+    for col in (74, 75):
+        raw = cell(col)
+        if raw in (None, ""):
+            continue
+        value = number(raw)
+        if value is None or (value < -0.000001 if zero_allowed else value <= 0):
+            yield col, "Reassessed ILI dimension must be positive when supplied. Zero is allowed for nothing reported, FP or FN."
 
 
 def _clean(value: Any) -> str:
@@ -543,13 +551,9 @@ def _worker(job_path: Path) -> None:  # pragma: no cover - exercised with deskto
 
         allowed = {-1, 0, 1}
         for row in rows:
-            for column, reason in depth_consistency_issues(lambda col: get(row, col), number):
-                issue(row, column, reason)
-            for column, label in ((74, "Peak LENGTH Reassessed"), (75, "Peak WIDTH Reassessed")):
-                value = number(get(row, column))
-                zero_allowed = get(row, 41) == "nothing_reported" or str(get(row, 84) or "").startswith(("FP ", "FN "))
-                if value is None or (value < 0 if zero_allowed else value <= 0):
-                    issue(row, column, f"{label} must be positive, or zero for nothing_reported/FP/FN; copy reported value when unchanged")
+            for check in (depth_consistency_issues, reassessed_dimension_issues):
+                for column, reason in check(lambda col: get(row, col), number):
+                    issue(row, column, reason)
             for column, label in zip(range(90, 96), ("POD (I)", "POI (I)", "POS (I)", "POD", "POI", "POS")):
                 value = number(get(row, column))
                 if value is None or value not in allowed:

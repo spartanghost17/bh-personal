@@ -466,7 +466,7 @@ class MigrationRegressionTests(unittest.TestCase):
         self.assertFalse(any(item['issue_code'] == 'NDE_DEPTH_BUTTON_REQUIRES_MM'
                              for item in plan['reviews']))
 
-    def test_template_check_only_requires_its_declared_inputs(self):
+    def test_template_check_accepts_blank_optional_measurements(self):
         matrix = {6: [None] * 95}
         def set_cell(col, value):
             matrix[6][col-1] = value
@@ -476,9 +476,10 @@ class MigrationRegressionTests(unittest.TestCase):
         for col in range(90, 96):
             set_cell(col, 1)
         self.assertEqual(self.ns['template_check_issues'](matrix, [6]), [])
-        # No raw NDE depth in AC, no NDE report date, and no calculated POF
-        # category are required by the template CheckConsistency VBA.
-        set_cell(74, None)
+        for col in (30, 54, 73, 74, 75):
+            set_cell(col, None)
+        self.assertEqual(self.ns['template_check_issues'](matrix, [6]), [])
+        set_cell(74, -1)
         issues = self.ns['template_check_issues'](matrix, [6])
         self.assertEqual([(item['target_row'], item['target_col']) for item in issues], [(6, 74)])
         set_cell(74, 40)
@@ -501,7 +502,9 @@ class MigrationRegressionTests(unittest.TestCase):
             for initial, final in ((0, None), (None, 0), (-1, -1)):
                 with self.subTest(feature=feature, initial=initial, final=final):
                     values[40], values[53], values[72] = feature, initial, final
-                    expected = {54, 73} if initial == -1 or (feature == 'Metal Loss' and initial == 0) else set()
+                    expected = {54, 73} if initial == -1 else set()
+                    if feature == 'Metal Loss' and initial == 0:
+                        expected = {54}
                     if feature == 'Metal Loss' and final == 0:
                         expected = {73}
                     self.assertEqual({issue['target_col'] for issue in check({6: values}, [6])}, expected)
@@ -1021,6 +1024,40 @@ class MigrationRegressionTests(unittest.TestCase):
         row = self.feature_row()
         row[27] = 'unrecognised location'
         self.assertEqual(self.ns['evaluate_performance'](row, False, .8)[0][1], None)
+
+    def test_missing_feature_type_only_blocks_results_that_depend_on_it(self):
+        evaluate = self.ns['evaluate_performance']
+        row = self.feature_row()
+        row[17], row[40] = 'Pipe Body Crack', None
+        self.assertEqual(evaluate(row, False, .8)[0], (-1, -1, -1))
+        row[17] = 'Mill Anomaly'
+        result, evidence = evaluate(row, False, .8)
+        self.assertEqual(result, (-1, None, -1))
+        self.assertIn('AO ILI Defect Type', evidence['reasons']['poi'])
+        row[17] = 'Nothing Found'
+        self.assertEqual(evaluate(row, False, .8)[0], (None, None, None))
+        row[17], row[40] = None, 'nothing_reported'
+        self.assertEqual(evaluate(row, False, .8)[0], (None, -1, -1))
+        row[83] = 'FN - B. SPEC'
+        self.assertEqual(evaluate(row, True, .8)[0], (-1, -1, -1))
+
+    def test_known_below_spec_depth_does_not_require_both_peak_dimensions(self):
+        row = self.feature_row()
+        row[29], row[35], row[51] = 4, None, 'MFL - SHR+'
+        with patch.dict(self.ns, {'minimum_depth': lambda values, depth, group: 5}):
+            evaluate = self.ns['evaluate_performance']
+            self.assertEqual(evaluate(row, False, .8)[0], (-1, -1, -1))
+            row[40] = None
+            self.assertEqual(evaluate(row, False, .8)[0], (-1, -1, -1))
+            row[29] = 6
+            self.assertEqual(evaluate(row, False, .8)[0], (None, None, None))
+
+    def test_missing_reassessed_side_shows_available_reported_side(self):
+        row = self.feature_row()
+        row[69] = None
+        result, evidence = self.ns['evaluate_performance'](row, True, .8)
+        self.assertEqual(result, (1, None, 1))
+        self.assertIn('Reported ILI side AY is External', evidence['reasons']['poi'])
 
     def test_genuine_poi_location_mismatch_is_explained(self):
         row = self.feature_row()
