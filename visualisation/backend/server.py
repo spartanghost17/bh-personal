@@ -1426,18 +1426,19 @@ class MigrationRepository:
 
     def build_emma_review_tree(
         self, destination: Path, *, emat: MigrationRepository | None = None, staged_laserscan: Path | None = None,
-        mapping_review: Path | None = None,
+        mapping_review: Path | None = None, laser_only: bool = False,
     ) -> Path:
         destination = destination.resolve()
         destination.parent.mkdir(parents=True, exist_ok=True)
         # A short staging name keeps the same path budget as emma-review on Windows.
         staging = Path(tempfile.mkdtemp(prefix=".e-", dir=destination.parent))
         longest_root = max((staging, destination), key=lambda path: len(str(path)))
-        jobs = [dict(job) for job in self.jobs()]
-        if emat is not None:
-            overlap_notes = emat.source_overlap_notes()
+        jobs = [] if laser_only else [dict(job) for job in self.jobs()]
+        laser_repository = self if laser_only else emat
+        if laser_repository is not None:
+            overlap_notes = laser_repository.source_overlap_notes()
             jobs.extend({**job, "source_type": "LaserScan", "source_review_note": overlap_notes.get(
-                str(safe_path(job.get("source_workbook"))).casefold())} for job in emat.jobs())
+                str(safe_path(job.get("source_workbook"))).casefold())} for job in laser_repository.jobs())
         combined = EmmaFindingsWriter(jobs, include_manual_review=True)
         source_groups: dict[tuple[str, str, str, str], set[str]] = {}
         source_limits: dict[tuple[str, str, str, str, str], int] = {}
@@ -1528,7 +1529,10 @@ class MigrationRepository:
             folder = prefix / source_label / "source-review"
             folder.mkdir(parents=True)
             original_name = bounded_migration_folder_name(original.stem, 45) + original.suffix
-            shutil.copy2(original, folder / original_name)
+            if original.is_file():
+                shutil.copy2(original, folder / original_name)
+            else:
+                print(f"[Emma review] Original for the staged LaserScan workbook is unavailable: {original}", flush=True)
             shutil.copy2(staged_laserscan, folder / staged_laserscan.name)
         print("[Emma review] Building combined findings workbook", flush=True)
         combined.save(staging / "DIGDB_migration_handoff.xlsx")
@@ -1539,7 +1543,7 @@ class MigrationRepository:
             "Folders are organised as <file-type>/<no-findings|review-items|validation-gaps|conversion-error>/<year>/<original-file-name>/<contract>.\n"
             "Open the File Summary and Findings tabs for the outcome of each source, including jobs held before a workbook could be created.\n"
             "Each contract folder contains the original workbook, its migrated workbook when available, and a styled .xlsx findings workbook.\n"
-            "The 2021 LaserScan source-review folder contains staged evidence for the mixed Enbridge workbook. Its rows are pending approval for template conversion.\n"
+            "When available, the 2021 LaserScan source-review folder includes staged evidence for the mixed Enbridge workbook. Those rows are pending approval for template conversion.\n"
             "If the original and migrated filenames would collide, the original is prefixed original__.\n"
             "Very long original filenames or folder names are shortened with a stable hash to keep Windows paths usable. The register preserves the original name.\n"
             "Open DIGDB_migration_handoff.xlsx for the complete filterable register.\n",
@@ -1636,9 +1640,9 @@ class MigrationRepository:
 
 def resolve_emma_registers(
     project_root: Path, *, nonlaser_output: str | Path | None = None,
-    laser_output: str | Path | None = None,
+    laser_output: str | Path | None = None, require_both: bool = True,
 ) -> dict[str, Path]:
-    """Read both handoff inputs from the standard folders or explicit overrides."""
+    """Select saved handoff registers from the standard folders or explicit overrides."""
     output = (project_root / "discovery_output").resolve()
     filename = "migration_master_register.xlsx"
     settings = {
@@ -1646,16 +1650,45 @@ def resolve_emma_registers(
         "LaserScan": ("laserscan", laser_output, "LASERSCAN_OUTPUT_DIRECTORY"),
     }
     selected: dict[str, Path] = {}
+    missing: list[Path] = []
     for kind, (folder, override, setting) in settings.items():
         location = output / (override or folder)
         register = location if location.suffix.casefold() == ".xlsx" else location / filename
         if not register.is_file():
-            raise FileNotFoundError(f"{kind} register missing at {register}. Check {setting}.")
+            if require_both or register.resolve() != (output / folder / filename).resolve():
+                raise FileNotFoundError(f"{kind} register missing at {register}. Check {setting}.")
+            missing.append(register)
+            continue
         selected[kind] = register.resolve()
 
-    if selected["Non-LaserScan"].samefile(selected["LaserScan"]):
+    if not selected:
+        raise FileNotFoundError("No saved migration registers found. Expected " + " or ".join(map(str, missing)))
+    if len(selected) == 2 and selected["Non-LaserScan"].samefile(selected["LaserScan"]):
         raise ValueError("Select a separate register for each inspection type.")
     return selected
+
+
+def build_emma_review(project_root: Path, registers: dict[str, Path]) -> Path:
+    """Build a handoff for the explicitly selected inspection types."""
+    nonlaser = registers.get("Non-LaserScan")
+    laser = registers.get("LaserScan")
+    primary_register = nonlaser or laser
+    if primary_register is None:
+        raise FileNotFoundError("Select at least one saved migration register for the Emma handoff.")
+    for kind, path in registers.items():
+        if not path.is_file():
+            raise FileNotFoundError(f"{kind} migration register missing: {path}")
+    if nonlaser is not None and laser is not None and laser.samefile(nonlaser):
+        raise ValueError(f"Use different registers for Non-LaserScan and LaserScan: {laser}")
+    primary = MigrationRepository(primary_register)
+    emat = MigrationRepository(laser) if nonlaser is not None and laser is not None else None
+    return primary.build_emma_review_tree(
+        project_root / "discovery_output" / "emma-review",
+        emat=emat,
+        staged_laserscan=(emat or primary).staged_laserscan_path if laser is not None else None,
+        mapping_review=nonlaser.parent / "migration_mapping_review.xlsx" if nonlaser else None,
+        laser_only=nonlaser is None,
+    )
 
 
 def build_latest_emma_review(
@@ -1663,20 +1696,11 @@ def build_latest_emma_review(
 ) -> Path:
     """Package the saved Non-LaserScan and LaserScan batches side by side."""
     nonlaser = register or latest_complete_register(project_root)
-    if not nonlaser.is_file():
-        raise FileNotFoundError(f"Non-LaserScan migration register missing: {nonlaser}")
     laser = laser_register if laser_register is not None else latest_emat_register(project_root)
-    laser_available = laser.is_file()
-    if laser_register is not None and not laser_available:
-        raise FileNotFoundError(f"LaserScan migration register missing: {laser}")
-    if laser_available and laser.samefile(nonlaser):
-        raise ValueError(f"Use different registers for Non-LaserScan and LaserScan: {laser}")
-    emat = MigrationRepository(laser) if laser_available else None
-    return MigrationRepository(nonlaser).build_emma_review_tree(
-        project_root / "discovery_output" / "emma-review", emat=emat,
-        staged_laserscan=emat.staged_laserscan_path if emat else None,
-        mapping_review=nonlaser.parent / "migration_mapping_review.xlsx",
-    )
+    selected = {"Non-LaserScan": nonlaser}
+    if laser_register is not None or laser.is_file():
+        selected["LaserScan"] = laser
+    return build_emma_review(project_root, selected)
 
 
 REPOSITORY = MigrationRepository()

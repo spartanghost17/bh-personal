@@ -12,7 +12,7 @@ from zipfile import ZipFile
 
 from openpyxl import Workbook, load_workbook
 
-from backend.server import EmmaFindingsWriter, MigrationRepository, bounded_migration_folder_name, build_latest_emma_review, compact_filename, effective_failure_code, emat_repository, latest_complete_register, latest_emat_register, outcome_category, parse_json_cell, performance_related_columns, resolve_emma_registers, row_dicts, source_identity
+from backend.server import EmmaFindingsWriter, MigrationRepository, bounded_migration_folder_name, build_emma_review, build_latest_emma_review, compact_filename, effective_failure_code, emat_repository, latest_complete_register, latest_emat_register, outcome_category, parse_json_cell, performance_related_columns, resolve_emma_registers, row_dicts, source_identity
 from backend.audit_reader import open_audit
 from backend.server import laser_audit_row
 
@@ -278,6 +278,64 @@ class RepositoryTests(unittest.TestCase):
                 resolve_emma_registers(root)
             self.assertIn(str(registers["LaserScan"]), str(missing.exception))
             self.assertEqual(resolve_emma_registers(root, laser_output=external_register)["LaserScan"], external_register)
+
+    def test_emma_handoff_uses_the_available_registers(self) -> None:
+        for include_nonlaser, include_laser in ((True, False), (False, True), (True, True)):
+            with self.subTest(nonlaser=include_nonlaser, laser=include_laser), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                origin = root / "data/2023/Non-LaserScan/mixed.xlsm"
+                origin.parent.mkdir(parents=True)
+                Workbook().save(origin)
+                expected = []
+                for present, kind, contract in (
+                    (include_nonlaser, "Non-LaserScan", "TEST_01A"),
+                    (include_laser, "LaserScan", "TEST_01B"),
+                ):
+                    if not present:
+                        continue
+                    register = root / "discovery_output" / kind.lower() / "migration_master_register.xlsx"
+                    register.parent.mkdir(parents=True)
+                    book = Workbook()
+                    book.active.title = "Contract Register"
+                    book.active.append(["source_workbook", "contract_id", "status"])
+                    book.active.append([str(origin), contract, "PASSED_WITH_REVIEW"])
+                    book.save(register)
+                    expected.append((kind, contract))
+                    if kind == "LaserScan":
+                        staged = MigrationRepository(register).staged_laserscan_path
+                        staged.parent.mkdir()
+                        review = Workbook()
+                        review.active.title = "Source and rules"
+                        review.active["B2"] = str(root / "unavailable-mixed.xlsb")
+                        review.save(staged)
+
+                registers = resolve_emma_registers(root, require_both=False)
+                self.assertEqual(list(registers), [kind for kind, _ in expected])
+                destination = build_emma_review(root, registers)
+                self.assertEqual({path.name for path in destination.iterdir() if path.is_dir()},
+                                 {kind.lower() for kind, _ in expected})
+                for kind, contract in expected:
+                    findings = destination / kind.lower() / "review-items/2023/mixed" / contract
+                    self.assertTrue((findings / f"{contract}_migration_findings.xlsx").is_file())
+                if include_laser:
+                    self.assertEqual(len(list(destination.rglob("2021 LaserScan review candidates.xlsx"))), 1)
+                handoff = load_workbook(destination / "DIGDB_migration_handoff.xlsx", read_only=True, data_only=True)
+                try:
+                    self.assertEqual([row["Type"] for row in row_dicts(handoff["File Summary"])],
+                                     [kind for kind, _ in expected])
+                    self.assertEqual("Manual Review 2023-2025" in handoff.sheetnames, include_nonlaser)
+                finally:
+                    handoff.close()
+
+    def test_emma_handoff_requires_a_saved_register(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            previous = root / "discovery_output/emma-review/README.txt"
+            previous.parent.mkdir(parents=True)
+            previous.write_text("Existing handoff", encoding="utf-8")
+            with self.assertRaisesRegex(FileNotFoundError, "No saved migration registers"):
+                resolve_emma_registers(root, require_both=False)
+            self.assertEqual(previous.read_text(encoding="utf-8"), "Existing handoff")
 
     def test_performance_only_target_cause_is_not_called_consistency_failure(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
