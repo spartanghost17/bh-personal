@@ -12,7 +12,7 @@ from zipfile import ZipFile
 
 from openpyxl import Workbook, load_workbook
 
-from backend.server import EmmaFindingsWriter, MigrationRepository, bounded_migration_folder_name, build_latest_emma_review, compact_filename, effective_failure_code, emat_repository, latest_complete_register, latest_emat_register, outcome_category, parse_json_cell, performance_related_columns, row_dicts, source_identity
+from backend.server import EmmaFindingsWriter, MigrationRepository, bounded_migration_folder_name, build_latest_emma_review, compact_filename, effective_failure_code, emat_repository, latest_complete_register, latest_emat_register, outcome_category, parse_json_cell, performance_related_columns, resolve_emma_registers, row_dicts, source_identity
 from backend.audit_reader import open_audit
 from backend.server import laser_audit_row
 
@@ -254,6 +254,39 @@ class RepositoryTests(unittest.TestCase):
                 self.assertEqual(rows[-1]["Source note"], "Review mixed data")
             finally:
                 handoff.close()
+
+    def test_emma_finds_both_registers_in_custom_output_folders(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            output = root / "discovery_output"
+            registers = {
+                "Non-LaserScan": output / "optimized_migration/migration_master_register.xlsx",
+                "LaserScan": output / "results/december/migration_master_register.xlsx",
+                "Plan": output / "planning/migration_master_register.xlsx",
+            }
+            for kind, path in registers.items():
+                path.parent.mkdir(parents=True)
+                workbook = Workbook()
+                sheet = workbook.active
+                sheet.title = "Contract Register"
+                sheet.append(["source_workbook", "status", "mode", "notebook_version"])
+                # A LaserScan run can contain a source from the Non-LaserScan input folder.
+                sheet.append([str(root / "data-input/2025/Non-LaserScan/mixed.xlsx"),
+                              "PLANNED" if kind == "Plan" else "PASSED",
+                              "plan" if kind == "Plan" else "excel",
+                              "laserscan-1.4" if kind == "LaserScan" else "5.99.15"])
+                workbook.save(path)
+                workbook.close()
+            self.assertEqual(resolve_emma_registers(root), {
+                "Non-LaserScan": registers["Non-LaserScan"], "LaserScan": registers["LaserScan"],
+            })
+
+            external_register = root / "LaserScan register.xlsx"
+            registers["LaserScan"].rename(external_register)
+            with self.assertRaises(FileNotFoundError) as missing:
+                resolve_emma_registers(root)
+            self.assertIn(str(registers["Non-LaserScan"]), str(missing.exception))
+            self.assertEqual(resolve_emma_registers(root, laser_output=external_register)["LaserScan"], external_register)
 
     def test_performance_only_target_cause_is_not_called_consistency_failure(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
