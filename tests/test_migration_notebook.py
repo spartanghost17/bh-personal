@@ -1145,6 +1145,31 @@ class MigrationRegressionTests(unittest.TestCase):
         finally:
             self.ns.update(EXCEL_WORKER_SOURCE=old_worker,JOB_TIMEOUT_SECONDS=old_timeout)
 
+    def test_noop_technical_retry_preserves_completed_register_and_log(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            register = root / 'migration_master_register.xlsx'
+            workbook = Workbook()
+            sheet = workbook.active
+            sheet.title = 'Contract Register'
+            sheet.append(['contract_id', 'status'])
+            sheet.append(['TEST_01A', 'PASSED'])
+            workbook.save(register)
+            workbook.close()
+            original_register = register.read_bytes()
+            log = root / 'migration_errors.txt'
+            log.write_text('DIGDB run started yesterday\nRun finished yesterday\n', encoding='utf-8')
+            original_log = log.read_bytes()
+
+            with patch.dict(self.ns, dict(OUTPUT_ROOT=root, EXECUTION_MODE='excel',
+                                         RETRY_TECHNICAL_ONLY=True, RETRY_FAILED_ONLY=False,
+                                         TARGET_SCHEMA_REFRESH_ONLY=False)), contextlib.redirect_stdout(io.StringIO()):
+                results = self.ns['run_batch']()
+
+            self.assertEqual(results, [{'contract_id': 'TEST_01A', 'status': 'PASSED'}])
+            self.assertEqual(register.read_bytes(), original_register)
+            self.assertEqual(log.read_bytes(), original_log)
+
     def test_resume_verifies_output_hash_and_changed_inputs(self):
         base=self.stage['contracts']['452055_26B'][0]
         with tempfile.TemporaryDirectory(dir=ROOT) as folder:
