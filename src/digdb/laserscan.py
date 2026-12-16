@@ -22,6 +22,7 @@ from digdb.source_paths import source_root
 
 
 MAPPING_NAME = "LaserScan old vs new correlation mapping.xlsx"
+NOTEBOOK_VERSION = "laserscan-1.4"
 BASE_NOTEBOOK = "digdb_discovery_cleansing_and_migration_sizing_v5_85-full-migration.ipynb"
 SHARED_CELLS = ("migration-01", "migration-03", "migration-05", "migration-07",
                 "migration-09", "migration-11", "migration-13", "migration-15")
@@ -942,7 +943,7 @@ def run_laserscan(root, *, years, mode, template, certainty, proximity_unit=None
     print(f"LaserScan mode: {mode} | years: {', '.join(sorted(years))} | POS certainty: {certainty:.0%} "
           f"| Excel deadline: {job_timeout_seconds}s")
     common.update(EXECUTION_MODE=mode, OUTPUT_ROOT=output_root, TEMPLATE_PATH=template,
-                  NOTEBOOK_VERSION="laserscan-1.4", TARGET_SCHEMA_REFRESH_ONLY=False,
+                  NOTEBOOK_VERSION=NOTEBOOK_VERSION, TARGET_SCHEMA_REFRESH_ONLY=False,
                   JOB_TIMEOUT_SECONDS=job_timeout_seconds, RETRY_FAILED_ONLY=False, RETRY_TECHNICAL_ONLY=retry_technical,
                   infer_source_year=lambda source: int(source.relative_to(data_root).parts[0]),
                   discover_sources=lambda: available[:limit],
