@@ -167,6 +167,7 @@ PERFORMANCE_TARGET_COLUMNS = {
 REVIEW_TARGET_COLUMNS = {
     "EXISTING_RCA_CATEGORY_FALLBACK": 83,
     "LEGACY_PEAK_POF_RETAINED": 35,
+    "NDE_PEAK_POF_SOURCE_REVIEW_REQUIRED": 35,
     "MANUAL_RCA_REQUIRED": 83,
     "WELD_ASSOCIATION_REVIEW": 22,
     "PERIOD_INFERRED_FROM_ILI_REPORT_DATE": 2,
@@ -174,6 +175,7 @@ REVIEW_TARGET_COLUMNS = {
     "PERIOD_YEAR_ONLY_ASSUMED_JANUARY": 2,
     "PERIOD_ANNOTATION_IGNORED": 2,
 }
+PEAK_POF_REVIEW_CODES = {"LEGACY_PEAK_POF_RETAINED", "NDE_PEAK_POF_SOURCE_REVIEW_REQUIRED"}
 DATE_FALLBACK_CODES = {
     "PERIOD_INFERRED_FROM_ILI_REPORT_DATE",
     "PERIOD_INFERRED_FROM_ILI_RECEIVE_DATE",
@@ -984,7 +986,7 @@ class MigrationRepository:
                 code = issue.get("issue_code")
                 col = issue.get("target_col") or REVIEW_TARGET_COLUMNS.get(code)
                 needed_columns[row].add(col)
-                if code == "LEGACY_PEAK_POF_RETAINED":
+                if code in PEAK_POF_REVIEW_CODES:
                     needed_columns[row].update((35, 36, 37, 26))
                 if code in {"MANUAL_RCA_REQUIRED", "EXISTING_RCA_CATEGORY_FALLBACK", "RCA_MAPPING_REVIEW_REQUIRED", "RCA_PAIR_MISMATCH"}:
                     needed_columns[row].update((83, 84))
@@ -1206,6 +1208,8 @@ class MigrationRepository:
                         row["Missing input names"] = "Main RCA Category; Main RCA Error"
                     elif code == "LEGACY_PEAK_POF_RETAINED":
                         add_required_inputs(row, target_row, [35, 36, 37, 26])
+                    elif code == "NDE_PEAK_POF_SOURCE_REVIEW_REQUIRED":
+                        add_required_inputs(row, target_row, [36, 37, 26])
                     elif code in {"EXISTING_RCA_CATEGORY_FALLBACK", "RCA_MAPPING_REVIEW_REQUIRED"}:
                         add_required_inputs(row, target_row, [83, 84])
                     elif code == "PERIOD_YEAR_ONLY_ASSUMED_JANUARY":

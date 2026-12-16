@@ -545,7 +545,7 @@ class MigrationRegressionTests(unittest.TestCase):
         values[30],values[31] = 'Missing Info',None
         self.assertNotIn((6,35), self.ns['plan_contract']([replace(base,values=tuple(values))],self.authorities)['writes'])
 
-    def test_legacy_peak_pof_is_never_restored_from_source(self):
+    def test_legacy_peak_pof_is_reported_for_confirmation_when_inputs_are_blank(self):
         records,plan,matrix,events = self.validation_fixture()
         values = list(records[0].values)
         values[30],values[31],values[32] = 'GC',None,None
@@ -559,7 +559,10 @@ class MigrationRegressionTests(unittest.TestCase):
         self.assertEqual(audit['source_column'],31)
         self.assertEqual(audit['old_value'],'GC')
         self.assertEqual(audit['category'],'macro-populated')
-        self.assertFalse(any(e['stage']=='legacy_peak_pof_restored' for e in events))
+        self.assertEqual(audit['persisted_value'], 'Missing Info')
+        review = next(item for item in plan['reviews']
+                      if item['target_row'] == 6 and item['issue_code'] == 'NDE_PEAK_POF_SOURCE_REVIEW_REQUIRED')
+        self.assertEqual((review['source_column'], review['source_value'], review['target_col']), (31, 'GC', 35))
 
     def test_differing_source_headers_do_not_shift_context(self):
         record = self.stage['contracts']['452055_26B'][0]
@@ -1013,12 +1016,27 @@ class MigrationRegressionTests(unittest.TestCase):
 
     def test_geometry_threshold_gap_does_not_ask_for_metal_loss_resolution(self):
         row = self.feature_row()
-        row[7], row[9], row[17], row[40], row[51] = 'MFL4', 8.625, 'Dent', 'Dent', None
+        row[7], row[9], row[17], row[40], row[51] = 'MFL4', 8.8, 'Dent', 'Dent', None
         result, evidence = self.ns['evaluate_performance'](row, False, .8)
         self.assertEqual(result, (None, None, None))
-        self.assertIn("Geometry Specs threshold for H 'MFL4', J 8.625 in", evidence['reasons']['pod'])
+        self.assertIn("Geometry Specs threshold for H 'MFL4', J 8.8 in", evidence['reasons']['pod'])
         self.assertNotIn('AZ', evidence['reasons']['pod'])
         self.assertIn('POS depends on unresolved POD', evidence['reasons']['pos'])
+
+    def test_geometry_uses_nominal_lookup_size_for_documented_outside_diameters(self):
+        for feature in ('Dent', 'Ovality'):
+            for outside, nominal in ((6.625, 6), (8.625, 8), (10.75, 10), (12.75, 12)):
+                with self.subTest(feature=feature, outside=outside):
+                    row = self.feature_row()
+                    row[7], row[9], row[17], row[40], row[51] = 'MFL4', outside, feature, feature, None
+                    result, evidence = self.ns['evaluate_performance'](row, False, .8)
+                    self.assertEqual(evidence['spec_inputs']['diameter'], outside)
+                    self.assertEqual(evidence['spec_inputs']['lookup_diameter'], nominal)
+                    row[9] = nominal
+                    expected, nominal_evidence = self.ns['evaluate_performance'](row, False, .8)
+                    self.assertEqual(result, expected)
+                    self.assertEqual(evidence['d_min'], nominal_evidence['d_min'])
+                    self.assertIsNotNone(evidence['d_min'])
 
     def test_smless_is_a_selectable_seamless_pipe_type(self):
         transform = self.ns['transform_value']
