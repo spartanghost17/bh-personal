@@ -415,7 +415,8 @@ class RepositoryTests(unittest.TestCase):
             mapping.append([91, "POI (I)", None])
             evidence = audit.create_sheet("Performance Evidence")
             evidence.append(["target_excel_row", "field", "inputs", "reason"])
-            evidence.append([6, "poi_i", "{'R': 'Metal Loss', 'S': None, 'AB': None, 'AO': 'Metal Loss', 'AP': 'Near weld', 'AY': 'External'}", "ID/OD identification input missing"])
+            evidence.append([6, "poi_i", "{'R': 'Metal Loss', 'S': None, 'AB': None, 'AO': 'Metal Loss', 'AP': 'Near weld', 'AY': 'External'}",
+                             "ID/OD identification input missing; POS selected in-spec result BP missing at certainty 80%"])
             failures = audit.create_sheet("Validation Failures")
             failures.append(["issue_code", "target_row", "target_col", "expected", "actual", "reason"])
             failures.append(["PERFORMANCE_OUTPUT_INCOMPLETE", 6, 91, "calculated", None, "incomplete"])
@@ -430,6 +431,9 @@ class RepositoryTests(unittest.TestCase):
             reviews = audit.create_sheet("Review Items")
             reviews.append(["issue_code", "source_sheet", "source_row", "source_column", "target_row", "target_col", "source_value", "reason"])
             reviews.append(["MANUAL_RCA_REQUIRED", "Excavation Correlation", 5, None, 6, 83, None, "RCA pair required"])
+            reviews.append(["TEMPLATE_CONSISTENCY_FAILURE", None, None, None, 6, 91, None, "POD/POI/POS must be -1, 0 or 1"])
+            reviews.append(["TEMPLATE_CONSISTENCY_FAILURE", None, None, None, 6, 84, None, "RCA category and error required when an initial POD/POI/POS is 0"])
+            reviews.append(["TEMPLATE_CONSISTENCY_FAILURE", None, None, None, 6, 74, None, "Reassessed ILI measurement required"])
             reviews.append(["PERIOD_INFERRED_FROM_ILI_RECEIVE_DATE", "Excavation Correlation", 5, 1, 6, 2, 2023, "Period 2023 used ILI Receive Date 2023-05-01 for month/year"])
             audit.save(audit_path)
 
@@ -456,6 +460,9 @@ class RepositoryTests(unittest.TestCase):
             rows = list(csv.DictReader(io.StringIO(body.decode("utf-8-sig"))))
             self.assertEqual(filename, "TEST_01A_migration_findings.csv")
             self.assertEqual(rows[0]["Missing input aliases"], "AB")
+            self.assertEqual(rows[0]["Reason"], "ID/OD identification input missing")
+            self.assertEqual([item["Reason"] for item in rows if item["Finding code"] == "TEMPLATE_CONSISTENCY_FAILURE"],
+                             ["Reassessed ILI measurement required"])
             self.assertEqual(rows[0]["Missing input names"], "ID/OD location")
             self.assertEqual(rows[0]["Original cell(s)"], "Excavation Correlation!T5")
             self.assertEqual(rows[0]["Original row"], "5")

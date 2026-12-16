@@ -38,7 +38,7 @@ from openpyxl import load_workbook
 from openpyxl import Workbook
 from openpyxl.cell import WriteOnlyCell
 from openpyxl.styles import Alignment, Font, PatternFill
-from openpyxl.utils import get_column_letter
+from openpyxl.utils import column_index_from_string, get_column_letter
 
 from digdb.source_paths import local_source_path, source_relative_path, source_root
 
@@ -179,15 +179,6 @@ DATE_FALLBACK_CODES = {
     "PERIOD_INFERRED_FROM_ILI_RECEIVE_DATE",
     "PERIOD_YEAR_ONLY_ASSUMED_JANUARY",
     "PERIOD_ANNOTATION_IGNORED",
-}
-
-PERFORMANCE_PREREQUISITES = {
-    "pod_i": [30, 35, 36, 37, 10, 52],
-    "pod": [31, 35, 36, 37, 10, 52],
-    "poi_i": [18, 28, 41, 51],
-    "poi": [18, 28, 41, 70],
-    "pos_i": [30, 54, 52, 53, 35],
-    "pos": [31, 73, 52, 53, 35],
 }
 
 CALCULATION_PREREQUISITES = {
@@ -385,26 +376,57 @@ def source_type_slug(value: Any) -> str:
     return key or "unclassified"
 
 
-def performance_related_columns(evidence: dict[str, Any]) -> list[int]:
-    field = str(evidence.get("field") or "")
+def performance_reason(evidence: dict[str, Any]) -> str:
+    field = str(evidence.get("field") or "").removesuffix("_i")
     reason = str(evidence.get("reason") or "")
-    if reason.startswith("Feature input missing or unapproved:"):
-        return [column for alias, column in (("R", 18), ("AO", 41)) if re.search(rf"\b{alias}\b", reason)]
-    columns = list(PERFORMANCE_PREREQUISITES.get(field, []))
-    for token in re.findall(r"\b(?:AD|AE|AI|AJ|AK|AZ|BR|CB|CC|CD|CF|H|J|Z)\b", reason):
-        column = 0
-        for character in token:
-            column = column * 26 + ord(character) - 64
-        if column not in columns:
-            columns.append(column)
-    selected = re.search(r"result ([A-Z]{1,2}) missing", reason)
-    if selected:
-        column = 0
-        for character in selected.group(1):
-            column = column * 26 + ord(character) - 64
-        if column not in columns:
-            columns.append(column)
-    return columns
+    # Older audits stored the same combined reason for all three calculations.
+    parts = reason.split("; ")
+    legacy_geometry = evidence.get("group") == "GEO" and "H/AZ recognized technology/specification" in reason
+    if (len(parts) < 2 and not legacy_geometry
+            or not all(part.startswith(("POD minimum depth unavailable:", "ID/OD identification input missing", "POS ")) for part in parts)):
+        return reason
+    pod = next((part for part in parts if part.startswith("POD ")), "")
+    if evidence.get("group") == "GEO" and pod:
+        inputs = evidence.get("inputs") or {}
+        tech = inputs.get("H")
+        if str(tech or "").strip().casefold() in {"mfl3", "mf3", "calscan", "mfl4", "mf4"}:
+            pod = pod.replace("H/AZ recognized technology/specification",
+                              f"check Geometry Specs for H {tech!r} and J {inputs.get('J')} in")
+        else:
+            pod = pod.replace("H/AZ recognized technology/specification", "H recognized geometry inspection technology")
+    if field == "pod":
+        return pod
+    if field == "poi":
+        return next((part for part in parts if part.startswith("ID/OD")), "") or (
+            f"POI depends on the detection threshold. {pod}" if pod else "")
+    if field == "pos":
+        pos = next((part for part in parts if part.startswith("POS ")), "")
+        return f"{pos}. {pod}" if pos == "POS depends on unresolved POD" and pod else pos
+    return reason
+
+
+def performance_related_columns(evidence: dict[str, Any]) -> list[int]:
+    reason = performance_reason(evidence)
+    if reason.startswith("ID/OD identification input missing"):
+        return [28, 51 if evidence.get("field") == "poi_i" else 70]
+    aliases = re.findall(r"\b(?:R|AO|AD|AE|AI|AJ|AK|AZ|BB|BN|BP|BU|CC|CD|H|J|Z)\b", reason)
+    return [column_index_from_string(alias) for alias in dict.fromkeys(aliases)]
+
+
+def distinct_review_rows(validation_rows: list[dict], review_rows: list[dict]) -> list[dict]:
+    performance_gaps = {(row.get("target_row"), row.get("target_col")) for row in validation_rows
+                        if row.get("issue_code") == "PERFORMANCE_OUTPUT_INCOMPLETE"}
+    rca_rows = {row.get("target_row") for row in review_rows if row.get("issue_code") == "MANUAL_RCA_REQUIRED"}
+    return [
+        row for row in review_rows
+        if row.get("issue_code") != "TEMPLATE_CONSISTENCY_FAILURE"
+        or not (
+            (row.get("target_row"), row.get("target_col")) in performance_gaps
+            and row.get("reason") == "POD/POI/POS must be -1, 0 or 1"
+            or row.get("target_row") in rca_rows and row.get("target_col") in (83, 84)
+            and row.get("reason") == "RCA category and error required when an initial POD/POI/POS is 0"
+        )
+    ]
 
 
 def export_cell(value: Any) -> Any:
@@ -509,6 +531,8 @@ class EmmaFindingsWriter:
             ("Red", "Migrated workbook has unresolved validation requirements."),
             ("Blue", "Source and migrated cell coordinates."),
             ("Findings", "Filter by source file, finding code or migrated row."),
+            ("Validation", "Start with the stated blocker. One source input can affect several calculated cells on the same row."),
+            ("Review", "Check the recorded source ambiguity or template check. A review entry alone does not make a calculation invalid."),
             ("Date Fallbacks", "Period dates inferred from other source evidence or a documented default."),
         ):
             guide.append([label, description])
@@ -857,7 +881,7 @@ class MigrationRepository:
                 evidence = performance_by_cell.get((target_row, target_col))
                 if evidence:
                     row["performance_evidence"] = evidence
-                    row["reason"] = evidence.get("reason") or row.get("reason")
+                    row["reason"] = performance_reason(evidence) or row.get("reason")
                 row["target_header"] = target_headers.get((target_row, target_col)) or column_headers.get(target_col)
                 issues.append({"kind": "validation", **row})
             for sheet in audit_tabs(workbook, "Review Items"):
@@ -937,6 +961,7 @@ class MigrationRepository:
             }
             validation_rows = [row for sheet in audit_tabs(workbook, "Validation Failures") for row in row_dicts(sheet)]
             review_rows = [row for sheet in audit_tabs(workbook, "Review Items") for row in row_dicts(sheet)]
+            review_rows = distinct_review_rows(validation_rows, review_rows)
             affected_performance = {
                 (row.get("target_row"), row.get("target_col")) for row in validation_rows
                 if row.get("target_col") in PERFORMANCE_TARGET_COLUMNS.values()
@@ -1107,7 +1132,7 @@ class MigrationRepository:
                     row = base_row("Validation", issue.get("issue_code") or issue.get("failure_code"), target_row, target_col)
                     row["Actual value"] = export_cell(issue.get("actual"))
                     row["Expected value"] = export_cell(issue.get("expected"))
-                    row["Reason"] = str((evidence or {}).get("reason") or issue.get("reason") or "")
+                    row["Reason"] = str(performance_reason(evidence or {}) or issue.get("reason") or "")
                     if evidence:
                         inputs = evidence.get("inputs") if isinstance(evidence.get("inputs"), dict) else {}
                         related = performance_related_columns(evidence)

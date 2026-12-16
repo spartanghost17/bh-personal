@@ -728,7 +728,9 @@ def _plan(records, authorities, common, proximity_unit):
                 if not cell:
                     review(col, reasons[col])
             elif cell or col == 8:
-                review(col, "No approved inspection technology/specification could be identified", cell)
+                reason = ("No approved inspection technology could be identified" if col == 8 else
+                          "Source tool label does not identify a selectable Spec Type")
+                review(col, reason, cell)
 
         status_cell = extra.get("status")
         status = _match_status(status_cell.value, key) if status_cell else ""

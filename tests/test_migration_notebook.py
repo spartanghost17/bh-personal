@@ -179,6 +179,11 @@ class MigrationRegressionTests(unittest.TestCase):
         self.assertEqual(plan['writes'][(6, 48)]['value'], '01:20')
         item = next(item for item in plan['audit'] if item['target_row'] == 6 and item['target_col'] == 48)
         self.assertEqual(item['treatment'], 'EXCEL_TIME_FRACTION_TO_HHMM')
+        values[record.bindings[48]-1] = 'NULL'
+        plan = self.ns['plan_target_schema']([replace(record, values=tuple(values))], self.authorities)
+        self.assertIsNone(plan['writes'][(6, 48)]['value'])
+        placeholder = next(item for item in plan['audit'] if item['target_col'] == 48)
+        self.assertEqual((placeholder['old_value'], placeholder['treatment']), ('NULL', 'SOURCE_MEASUREMENT_PLACEHOLDER'))
 
     def test_target_schema_optional_report_note_is_audited_without_business_review(self):
         source = DATA_ROOT / '2024/Non LaserScan/New Correlation/451252_20A_corr_mfl.xlsm'
@@ -779,6 +784,7 @@ class MigrationRegressionTests(unittest.TestCase):
         from openpyxl.utils.datetime import from_excel
         result=self.ns['transform_value']('ili_orientation',from_excel(4.4),'ILI Cluster Orientation',{}, {})
         self.assertEqual(result[0],'04:24')
+        self.assertIsNone(self.ns['transform_value']('ili_orientation', 'NULL', 'ILI Cluster Orientation', {}, {})[0])
         self.assertEqual(self.ns['transform_value']('period',2023,'Period',{}, {})[:2],
                          (datetime(2023,1,1),'YEAR_ONLY_PERIOD_JANUARY'))
 
@@ -928,6 +934,9 @@ class MigrationRegressionTests(unittest.TestCase):
             self.assertEqual(self.ns['transform_value']('nde_report_date',value,'NDE Report Date',{}, {})[0],datetime(2022,6,30))
         for value, expected in (('03 March 2018', datetime(2018, 3, 3)),
                                 ('11.11.2020', datetime(2020, 11, 11)),
+                                ('May-14-2012', datetime(2012, 5, 14)),
+                                ('March/22/2023', datetime(2023, 3, 22)),
+                                ('Jan/19/2024', datetime(2024, 1, 19)),
                                 ("'August 5, 2020 9:23 AM", datetime(2020, 8, 5, 9, 23))):
             self.assertEqual(self.ns['parse_explicit_date'](value), expected)
 
@@ -963,6 +972,35 @@ class MigrationRegressionTests(unittest.TestCase):
         self.assertEqual(self.ns['evaluate_performance'](row, False, .8)[0], (1,1,None))
         row[34] = None
         self.assertIn(None, self.ns['evaluate_performance'](row, False, .8)[0])
+
+    def test_performance_evidence_reports_only_that_cells_blocker(self):
+        row = self.feature_row()
+        row[27] = None
+        row[81] = None
+        _, evidence, _ = self.ns['performance_from_matrix']({6: row}, 1)
+        by_field = {item['field']: item for item in evidence}
+        self.assertEqual(by_field['pod']['value'], 1)
+        self.assertEqual(by_field['pod']['reason'], '')
+        self.assertEqual(by_field['poi']['reason'], 'ID/OD identification input missing')
+        self.assertIn('POS selected in-spec result CD missing at certainty 80%', by_field['pos']['reason'])
+        self.assertIn('BU ILI depth is unavailable', by_field['pos']['reason'])
+        self.assertIn('BU', by_field['pos']['inputs'])
+
+    def test_geometry_threshold_gap_does_not_ask_for_metal_loss_resolution(self):
+        row = self.feature_row()
+        row[7], row[9], row[17], row[40], row[51] = 'MFL4', 8.625, 'Dent', 'Dent', None
+        result, evidence = self.ns['evaluate_performance'](row, False, .8)
+        self.assertEqual(result, (None, None, None))
+        self.assertIn("Geometry Specs threshold for H 'MFL4', J 8.625 in", evidence['reasons']['pod'])
+        self.assertNotIn('AZ', evidence['reasons']['pod'])
+        self.assertIn('POS depends on unresolved POD', evidence['reasons']['pos'])
+
+    def test_smless_is_a_selectable_seamless_pipe_type(self):
+        transform = self.ns['transform_value']
+        result = transform('pipe_type', 'SMLess', 'Pipe Type', self.authorities['review'],
+                           self.authorities['taxonomy'])
+        self.assertEqual(result[:2], ('Seamless', 'APPROVED_NORMALISATION'))
+        self.assertIn(result[0], self.authorities['dropdown_values'][17])
 
     def test_missing_peak_pof_explains_upstream_dimensions_and_wall(self):
         row = self.feature_row()
