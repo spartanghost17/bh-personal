@@ -435,6 +435,28 @@ class MigrationRegressionTests(unittest.TestCase):
         self.assertEqual(unchanged_ili_carryforwards(values), {73:(54,42.5),74:(59,120)})
         self.assertEqual(unchanged_ili_carryforwards({54:'invalid',59:None,60:0,73:None,74:None,75:None}), {75:(60,0)})
 
+    def test_both_non_laserscan_planners_carry_forward_only_blank_ili_sides(self):
+        legacy = self.stage['contracts']['452055_26B'][0]
+        source = DATA_ROOT / '2024/Non LaserScan/New Correlation/451252_20A_corr_mfl.xlsm'
+        target = self.ns['extract_source'](source, self.authorities)['target_sheets'][0]['records'][0]
+        for planner, record in (('plan_contract', legacy), ('plan_target_schema', target)):
+            original, reassessed = record.bindings[51], record.bindings[70]
+            for source_value, expected in ((None, 'External'), ('INT', 'Internal'), ('OUTSIDE-ish', None)):
+                with self.subTest(planner=planner, reassessed=source_value):
+                    values = list(record.values)
+                    values[original-1], values[reassessed-1] = 'EXT', source_value
+                    plan = self.ns[planner]([replace(record, values=tuple(values))], self.authorities)
+                    self.assertEqual(plan['writes'][(6, 51)]['value'], 'External')
+                    self.assertEqual(plan['writes'][(6, 70)]['value'], expected)
+                    audit = next(item for item in plan['audit'] if item['target_row'] == 6 and item['target_col'] == 70)
+                    self.assertEqual(audit['old_value'], source_value)
+                    if source_value is None:
+                        alias = self.ns['get_column_letter'](original)
+                        self.assertEqual(audit['treatment'], 'ILI_REASSESSED_CARRIED_FORWARD')
+                        self.assertEqual(audit['source_inputs'], {alias: 'EXT'})
+                    else:
+                        self.assertNotEqual(audit['treatment'], 'ILI_REASSESSED_CARRIED_FORWARD')
+
     def test_existing_schema_preserves_supplied_nde_depth_percentages(self):
         self.assertFalse({30, 31} & RECOMPUTED_COLUMNS)
         self.assertTrue({35, 58, 90, 91, 92, 93, 94, 95} <= RECOMPUTED_COLUMNS)
