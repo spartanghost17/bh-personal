@@ -101,6 +101,51 @@ class MigrationRegressionTests(unittest.TestCase):
                         MigrationRepository._deploy_emma_review_tree(staging, destination)
             self.assertEqual((destination / 'new.txt').read_text(encoding='utf-8'), 'new')
 
+    def test_emma_notebooks_run_with_one_or_both_saved_registers(self):
+        notebooks = (ROOT / 'generate_emma_review_package.ipynb',
+                     ROOT / 'src/notebook/quick_refresh_new_correlation_and_emma_review.ipynb')
+        inspection_types = ('Non-LaserScan', 'LaserScan')
+        for available in ((inspection_types[0],), (inspection_types[1],), inspection_types):
+            with tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                project_marker = root / 'visualisation/backend/server.py'
+                project_marker.parent.mkdir(parents=True)
+                project_marker.touch()
+                for kind in inspection_types:
+                    output = root / 'discovery_output' / kind.lower()
+                    output.mkdir(parents=True)
+                    if kind not in available:
+                        continue
+                    source = root / 'data-input/2023' / kind / 'source.xlsx'
+                    source.parent.mkdir(parents=True)
+                    Workbook().save(source)
+                    book = Workbook()
+                    book.active.title = 'Contract Register'
+                    book.active.append(['source_workbook', 'contract_id', 'status'])
+                    book.active.append([str(source), 'CASE_01', 'PASSED'])
+                    book.save(output / 'migration_master_register.xlsx')
+                for path in notebooks:
+                    with self.subTest(available=available, notebook=path.name):
+                        cells = json.loads(path.read_text(encoding='utf-8'))['cells']
+                        namespace = {}
+                        with (contextlib.chdir(root), contextlib.redirect_stdout(io.StringIO()),
+                              patch.object(sys, 'path', sys.path.copy()),
+                              patch('digdb.progress_tracker.build_progress_tracker') as tracker,
+                              patch('subprocess.run') as verify):
+                            for cell in cells:
+                                if cell['cell_type'] == 'code':
+                                    exec(compile(''.join(cell['source']), str(path), 'exec'), namespace)
+                        self.assertEqual(tuple(namespace['registers']), available)
+                        handoff = root / 'discovery_output/emma-review'
+                        findings = list(handoff.rglob('*_migration_findings.xlsx'))
+                        self.assertEqual(len(findings), len(available))
+                        self.assertEqual({path.relative_to(handoff).parts[0] for path in findings},
+                                         {kind.lower() for kind in available})
+                        if path == notebooks[1]:
+                            self.assertFalse(namespace['REFRESH_TEMPLATES'])
+                            self.assertEqual(tracker.call_count, int('Non-LaserScan' in available))
+                            self.assertEqual(verify.call_count, tracker.call_count)
+
     def test_all_target_columns_have_explicit_treatment(self):
         specs = self.authorities['specs']
         self.assertEqual({s['target_col'] for s in specs}, set(range(2, 96)))

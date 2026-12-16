@@ -1650,21 +1650,23 @@ def resolve_emma_registers(
         "LaserScan": ("laserscan", laser_output, "LASERSCAN_OUTPUT_DIRECTORY"),
     }
     selected: dict[str, Path] = {}
-    missing: list[Path] = []
+    missing: dict[str, Path] = {}
     for kind, (folder, override, setting) in settings.items():
         location = output / (override or folder)
         register = location if location.suffix.casefold() == ".xlsx" else location / filename
         if not register.is_file():
-            if require_both or register.resolve() != (output / folder / filename).resolve():
+            if require_both:
                 raise FileNotFoundError(f"{kind} register missing at {register}. Check {setting}.")
-            missing.append(register)
+            missing[kind] = register
             continue
         selected[kind] = register.resolve()
 
     if not selected:
-        raise FileNotFoundError("No saved migration registers found. Expected " + " or ".join(map(str, missing)))
+        raise FileNotFoundError("No saved migration registers found. Expected " + " or ".join(map(str, missing.values())))
     if len(selected) == 2 and selected["Non-LaserScan"].samefile(selected["LaserScan"]):
         raise ValueError("Select a separate register for each inspection type.")
+    for kind, path in missing.items():
+        print(f"[Emma review] Skipping {kind}. No saved register at {path}.", flush=True)
     return selected
 
 

@@ -278,6 +278,8 @@ class RepositoryTests(unittest.TestCase):
                 resolve_emma_registers(root)
             self.assertIn(str(registers["LaserScan"]), str(missing.exception))
             self.assertEqual(resolve_emma_registers(root, laser_output=external_register)["LaserScan"], external_register)
+            self.assertEqual(resolve_emma_registers(root, laser_output=output / "empty-laser", require_both=False),
+                             {"Non-LaserScan": registers["Non-LaserScan"]})
 
     def test_emma_handoff_uses_the_available_registers(self) -> None:
         for include_nonlaser, include_laser in ((True, False), (False, True), (True, True)):
