@@ -400,6 +400,35 @@ class RepositoryTests(unittest.TestCase):
             self.assertEqual(summary["stagedReview"], {"year": "2021", "rows": 1, "sourceFile": "mixed.xlsb"})
             self.assertIsNone(repository.summary()["stagedReview"])
 
+    def test_summary_counts_each_original_once_when_it_produces_saved_outputs(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            register = root / "migration_master_register.xlsx"
+            book = Workbook()
+            sheet = book.active
+            sheet.title = "Contract Register"
+            sheet.append(["source_workbook", "output_workbook", "status"])
+            for index, (source, status) in enumerate((
+                ("data/2021/Non-LaserScan/A/correlation.xlsm", "PASSED"),
+                ("data-input/2021/Non-LaserScan/A/correlation.xlsm", "PASSED_WITH_REVIEW"),
+                ("data/2021/Non-LaserScan/B/correlation.xlsm", "FAILED_VALIDATION"),
+                ("data/2023/Non-LaserScan/A/correlation.xlsm", "PASSED"),
+                ("data/2023/Non-LaserScan/held.xlsm", "FAILED_VALIDATION"),
+                ("data/2023/Non-LaserScan/skipped.xlsm", "SKIPPED_NOT_CORRELATION_SOURCE"),
+                ("data/2023/Non-LaserScan/interrupted.xlsm", "FAILED_TECHNICAL"),
+            )):
+                output = root / f"output-{index}.xlsm"
+                if index not in (4, 5):
+                    Workbook().save(output)
+                sheet.append([str(root / source), str(output), status])
+            book.save(register)
+
+            summary = MigrationRepository(register).summary()
+            self.assertEqual(summary["convertedOutputs"], 4)
+            self.assertEqual(summary["convertedSources"], 3)
+            self.assertEqual(summary["yearSummaries"]["2021"]["convertedSources"], 2)
+            self.assertEqual(summary["yearSummaries"]["2023"]["convertedSources"], 1)
+
     def test_job_findings_csv_includes_missing_alias_and_full_name(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

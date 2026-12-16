@@ -34,6 +34,7 @@ export interface SummaryMetrics {
   skippedJobs: number
   completedJobs: number
   convertedOutputs: number
+  convertedSources: number
   technicalFailures: number
   sourceRows: number
   outputRows: number

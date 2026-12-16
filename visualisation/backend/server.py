@@ -704,15 +704,20 @@ class MigrationRepository:
             if job.get("status") in {"FAILED_TECHNICAL", "FAILED_EXECUTION"}
             or job.get("failure_stage") in {"EXTRACTION", "EXCEL", "AUDIT"}
         )
+        converted = [
+            job for job in jobs
+            if job.get("output_exists") and job.get("status") in {"PASSED", "PASSED_WITH_REVIEW", "FAILED_VALIDATION"}
+        ]
+        converted_sources = {
+            _source_key(source) for job in converted if (source := job.get("source_workbook"))
+        }
         return {
             "totalJobs": len(jobs),
             "migrationJobs": len(jobs) - skipped,
             "skippedJobs": skipped,
             "completedJobs": completed,
-            "convertedOutputs": sum(
-                bool(job.get("output_exists")) and job.get("status") in {"PASSED", "PASSED_WITH_REVIEW", "FAILED_VALIDATION"}
-                for job in jobs
-            ),
+            "convertedOutputs": len(converted),
+            "convertedSources": len(converted_sources),
             "technicalFailures": technical_failures,
             "sourceRows": total_source_rows,
             "outputRows": total_output_rows,

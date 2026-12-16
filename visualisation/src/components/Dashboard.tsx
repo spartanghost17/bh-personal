@@ -49,11 +49,11 @@ interface DashboardProps {
 
 const MIGRATION_YEARS = ['2021', '2022', '2023', '2024', '2025']
 const EMPTY_YEAR: SummaryMetrics = {
-  totalJobs: 0, migrationJobs: 0, skippedJobs: 0, completedJobs: 0, convertedOutputs: 0,
+  totalJobs: 0, migrationJobs: 0, skippedJobs: 0, completedJobs: 0, convertedOutputs: 0, convertedSources: 0,
   technicalFailures: 0, sourceRows: 0, outputRows: 0, statusCounts: {}, failureCounts: {},
 }
 const METRIC_TOTALS = [
-  'totalJobs', 'migrationJobs', 'skippedJobs', 'completedJobs', 'convertedOutputs',
+  'totalJobs', 'migrationJobs', 'skippedJobs', 'completedJobs', 'convertedOutputs', 'convertedSources',
   'technicalFailures', 'sourceRows', 'outputRows',
 ] as const
 
@@ -165,17 +165,20 @@ export default function Dashboard({ dataset, summary, jobs, onInspect, view, onV
         </Alert>
       )}
       {view === 'overview' && yearJobs.length > 0 && <>
-      <Grid container spacing={2}>
-        <Grid size={{ xs: 12, sm: 6, lg: 3 }}>
+      <Grid container columns={{ xs: 1, sm: 2, lg: 5 }} spacing={2}>
+        <Grid size={1}>
+          <MetricCard label="Original files converted" value={metrics.convertedSources.toLocaleString()} note="Distinct source workbooks with a saved output" />
+        </Grid>
+        <Grid size={1}>
           <MetricCard label="Converted outputs" value={metrics.convertedOutputs} note={`${metrics.migrationJobs} eligible jobs | ${clean} with no findings`} />
         </Grid>
-        <Grid size={{ xs: 12, sm: 6, lg: 3 }}>
+        <Grid size={1}>
           <MetricCard label="Rows migrated" value={metrics.outputRows.toLocaleString()} note={`${metrics.sourceRows.toLocaleString()} accepted source rows`} />
         </Grid>
-        <Grid size={{ xs: 12, sm: 6, lg: 3 }}>
+        <Grid size={1}>
           <MetricCard label="Technical failures" value={metrics.technicalFailures} note="Excel, extraction and audit failures" />
         </Grid>
-        <Grid size={{ xs: 12, sm: 6, lg: 3 }}>
+        <Grid size={1}>
           <MetricCard label="Register updated" value={new Date(summary.generatedAt).toLocaleTimeString()} note="Refreshes as the notebook checkpoints" />
         </Grid>
       </Grid>
