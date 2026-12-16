@@ -255,37 +255,28 @@ class RepositoryTests(unittest.TestCase):
             finally:
                 handoff.close()
 
-    def test_emma_finds_both_registers_in_custom_output_folders(self) -> None:
+    def test_emma_uses_standard_output_folders_unless_overridden(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             output = root / "discovery_output"
             registers = {
-                "Non-LaserScan": output / "optimized_migration/migration_master_register.xlsx",
-                "LaserScan": output / "results/december/migration_master_register.xlsx",
-                "Plan": output / "planning/migration_master_register.xlsx",
+                "Non-LaserScan": output / "non-laserscan/migration_master_register.xlsx",
+                "LaserScan": output / "laserscan/migration_master_register.xlsx",
             }
-            for kind, path in registers.items():
+            legacy = output / "optimized_migration/migration_master_register.xlsx"
+            for path in (*registers.values(), legacy):
                 path.parent.mkdir(parents=True)
-                workbook = Workbook()
-                sheet = workbook.active
-                sheet.title = "Contract Register"
-                sheet.append(["source_workbook", "status", "mode", "notebook_version"])
-                # A LaserScan run can contain a source from the Non-LaserScan input folder.
-                sheet.append([str(root / "data-input/2025/Non-LaserScan/mixed.xlsx"),
-                              "PLANNED" if kind == "Plan" else "PASSED",
-                              "plan" if kind == "Plan" else "excel",
-                              "laserscan-1.4" if kind == "LaserScan" else "5.99.15"])
-                workbook.save(path)
-                workbook.close()
-            self.assertEqual(resolve_emma_registers(root), {
-                "Non-LaserScan": registers["Non-LaserScan"], "LaserScan": registers["LaserScan"],
-            })
+                path.touch()
+            registers["Non-LaserScan"].with_name("migration_errors.txt").write_text(
+                "Run finished yesterday\nDIGDB run started today", encoding="utf-8",
+            )
+            self.assertEqual(resolve_emma_registers(root), registers)
 
             external_register = root / "LaserScan register.xlsx"
             registers["LaserScan"].rename(external_register)
             with self.assertRaises(FileNotFoundError) as missing:
                 resolve_emma_registers(root)
-            self.assertIn(str(registers["Non-LaserScan"]), str(missing.exception))
+            self.assertIn(str(registers["LaserScan"]), str(missing.exception))
             self.assertEqual(resolve_emma_registers(root, laser_output=external_register)["LaserScan"], external_register)
 
     def test_performance_only_target_cause_is_not_called_consistency_failure(self) -> None:

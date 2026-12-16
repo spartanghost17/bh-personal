@@ -1600,36 +1600,11 @@ class MigrationRepository:
             workbook.close()
 
 
-def _emma_register_kind(register: Path) -> str | None:
-    """Identify a finished Excel register by its recorded migration and source types."""
-    try:
-        workbook = load_workbook(register, read_only=True, data_only=True)
-        try:
-            jobs = row_dicts(workbook["Contract Register"])
-        finally:
-            workbook.close()
-    except (OSError, BadZipFile, KeyError, ValueError):
-        return None
-    if not jobs or any(job.get("status") in {None, "RUNNING", "QUEUED", "PLANNED"}
-                       or job.get("mode") == "plan" for job in jobs):
-        return None
-    if any(str(job.get("notebook_version") or "").casefold().startswith("laserscan")
-           or job.get("migration_route") == "LASERSCAN_TEMPLATE_COPY" for job in jobs):
-        return "LaserScan"
-    source_types = {source_identity(job.get("source_workbook"))["source_type"] for job in jobs}
-    if source_types & {"LaserScan", "LaserScan - DigCom"}:
-        if "Non-LaserScan" not in source_types:
-            return "LaserScan"
-    elif "Non-LaserScan" in source_types:
-        return "Non-LaserScan"
-    return None
-
-
 def resolve_emma_registers(
     project_root: Path, *, nonlaser_output: str | Path | None = None,
     laser_output: str | Path | None = None,
 ) -> dict[str, Path]:
-    """Locate both saved registers, using explicit paths or the standard folders first."""
+    """Read both handoff inputs from the standard folders or explicit overrides."""
     output = (project_root / "discovery_output").resolve()
     filename = "migration_master_register.xlsx"
     settings = {
@@ -1640,30 +1615,9 @@ def resolve_emma_registers(
     for kind, (folder, override, setting) in settings.items():
         location = output / (override or folder)
         register = location if location.suffix.casefold() == ".xlsx" else location / filename
-        if register.is_file():
-            selected[kind] = register.resolve()
-        elif override:
+        if not register.is_file():
             raise FileNotFoundError(f"{kind} register missing at {register}. Check {setting}.")
-
-    if len(selected) < len(settings):
-        discovered = sorted(path for path in output.rglob(filename) if path.is_file())
-        candidates: dict[str, list[Path]] = defaultdict(list)
-        for register in discovered:
-            if register.resolve() not in selected.values() and (kind := _emma_register_kind(register)):
-                candidates[kind].append(register)
-        found = "\n".join(str(path) for path in discovered) or "(none)"
-        for kind, (_, _, setting) in settings.items():
-            if kind in selected:
-                continue
-            matches = candidates[kind]
-            if len(matches) == 1:
-                selected[kind] = matches[0]
-                continue
-            message = (f"Set {setting} to the absolute path of the saved {kind} register. "
-                       f"Registers found under {output}:\n{found}")
-            if matches:
-                raise ValueError(f"Multiple {kind} registers found. {message}")
-            raise FileNotFoundError(f"No {kind} register identified. {message}")
+        selected[kind] = register.resolve()
 
     if selected["Non-LaserScan"].samefile(selected["LaserScan"]):
         raise ValueError("Select a separate register for each inspection type.")
