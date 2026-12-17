@@ -62,12 +62,17 @@ def _is_emat_folder(name: str) -> bool:
 
 
 def latest_complete_register(project_root: Path, explicit_root: str | None = None) -> Path:
-    """Use the newest full run; a partial refresh must not replace the review UI."""
-    if explicit_root:
-        return (Path(explicit_root).resolve() / "migration_master_register.xlsx")
+    """Prefer the standard register, with older complete runs as a fallback."""
     output = project_root / "discovery_output"
     canonical = output / "non-laserscan" / "migration_master_register.xlsx"
-    if canonical.is_file() and batch_finished(canonical):
+    if explicit_root:
+        override = Path(explicit_root).resolve() / "migration_master_register.xlsx"
+        legacy = output / "optimized_migration" / "migration_master_register.xlsx"
+        if override != legacy.resolve():
+            return override if override.is_file() or not canonical.is_file() else canonical
+        if not canonical.is_file() and override.is_file():
+            return override
+    if canonical.is_file():
         return canonical
     data_root = source_root(project_root)
     expected = {
@@ -101,9 +106,7 @@ def latest_complete_register(project_root: Path, explicit_root: str | None = Non
                 complete.append(path)
         except (OSError, KeyError, StopIteration):
             continue
-    return max(complete, key=lambda path: path.stat().st_mtime_ns) if complete else (
-        project_root / "discovery_output" / "optimized_migration" / "migration_master_register.xlsx"
-    )
+    return max(complete, key=lambda path: path.stat().st_mtime_ns, default=canonical)
 
 
 def batch_finished(register: Path) -> bool:
@@ -121,6 +124,8 @@ def latest_emat_register(
         return Path(explicit_root).resolve() / "migration_master_register.xlsx"
     output = project_root / "discovery_output"
     canonical = output / "laserscan" / "migration_master_register.xlsx"
+    if include_checkpoints and canonical.is_file():
+        return canonical
     candidates = []
     for register in output.glob("*/migration_master_register.xlsx"):
         name = register.parent.name.casefold()
@@ -146,8 +151,7 @@ def latest_emat_register(
 
 
 EXPLICIT_OUTPUT_ROOT = os.environ.get("DIGDB_OUTPUT_ROOT")
-REGISTER_PATH = latest_complete_register(PROJECT_ROOT, EXPLICIT_OUTPUT_ROOT)
-OUTPUT_ROOT = REGISTER_PATH.parent
+EXPLICIT_EMAT = bool(EXPLICIT_OUTPUT_ROOT and _is_emat_folder(Path(EXPLICIT_OUTPUT_ROOT).name))
 DIST_ROOT = VISUALISATION_ROOT / "dist"
 
 MAX_GRID_ROWS = 250
@@ -632,8 +636,8 @@ class EmmaFindingsWriter:
 
 
 class MigrationRepository:
-    def __init__(self, register_path: Path = REGISTER_PATH) -> None:
-        self.register_path = register_path
+    def __init__(self, register_path: Path | None = None) -> None:
+        self.register_path = register_path or latest_complete_register(PROJECT_ROOT, EXPLICIT_OUTPUT_ROOT)
         self._cache = RegisterCache()
         self._lock = threading.RLock()
 
@@ -1705,14 +1709,14 @@ def build_latest_emma_review(
     return build_emma_review(project_root, selected)
 
 
-REPOSITORY = MigrationRepository()
-EXPLICIT_EMAT = EXPLICIT_OUTPUT_ROOT and _is_emat_folder(Path(EXPLICIT_OUTPUT_ROOT).name)
-NON_LASER_REPOSITORY = MigrationRepository(latest_complete_register(PROJECT_ROOT)) if EXPLICIT_EMAT else REPOSITORY
-
-
 @lru_cache(maxsize=8)
 def repository_for_register(register_path: Path) -> MigrationRepository:
     return MigrationRepository(register_path)
+
+
+def nonlaser_repository() -> MigrationRepository:
+    override = None if EXPLICIT_EMAT else EXPLICIT_OUTPUT_ROOT
+    return repository_for_register(latest_complete_register(PROJECT_ROOT, override))
 
 
 def emat_repository() -> MigrationRepository:
@@ -1766,9 +1770,11 @@ class RequestHandler(BaseHTTPRequestHandler):
         scoped = re.match(r"^/api/(non-laserscan|emat)(?=/)", path)
         emat_scope = scoped is not None and scoped[1] == "emat"
         try:
-            repository = REPOSITORY
+            if not path.startswith("/api/"):
+                self.serve_static(path)
+                return
+            repository = emat_repository() if emat_scope or (scoped is None and EXPLICIT_EMAT) else nonlaser_repository()
             if scoped:
-                repository = emat_repository() if emat_scope else NON_LASER_REPOSITORY
                 path = "/api" + path[scoped.end():]
             if path == "/api/health":
                 self.send_json(repository.health())
@@ -1864,10 +1870,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                 self.send_json(payload)
                 return
 
-            if path.startswith("/api/"):
-                self.send_error_json(HTTPStatus.NOT_FOUND, "API endpoint not found")
-                return
-            self.serve_static(parsed.path)
+            self.send_error_json(HTTPStatus.NOT_FOUND, "API endpoint not found")
         except KeyError as error:
             self.send_error_json(HTTPStatus.NOT_FOUND, str(error))
         except FileNotFoundError as error:
@@ -1907,7 +1910,8 @@ def main() -> None:
     args = parser.parse_args()
     server = ThreadingHTTPServer((args.host, args.port), RequestHandler)
     print(f"Migration Review API: http://{args.host}:{args.port}")
-    print(f"Register: {REGISTER_PATH}")
+    print(f"Non-LaserScan register: {nonlaser_repository().register_path}")
+    print(f"LaserScan register: {emat_repository().register_path}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

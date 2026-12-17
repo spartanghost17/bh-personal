@@ -12,7 +12,7 @@ from zipfile import ZipFile
 
 from openpyxl import Workbook, load_workbook
 
-from backend.server import EmmaFindingsWriter, MigrationRepository, bounded_migration_folder_name, build_emma_review, build_latest_emma_review, compact_filename, effective_failure_code, emat_repository, latest_complete_register, latest_emat_register, outcome_category, parse_json_cell, performance_related_columns, resolve_emma_registers, row_dicts, source_identity
+from backend.server import EmmaFindingsWriter, MigrationRepository, bounded_migration_folder_name, build_emma_review, build_latest_emma_review, compact_filename, effective_failure_code, emat_repository, latest_complete_register, latest_emat_register, nonlaser_repository, outcome_category, parse_json_cell, performance_related_columns, resolve_emma_registers, row_dicts, source_identity
 from backend.audit_reader import open_audit
 from backend.server import laser_audit_row
 
@@ -161,6 +161,28 @@ class RepositoryTests(unittest.TestCase):
                 workbook.save(path)
             self.assertEqual(latest_complete_register(root), old)
 
+    def test_nonlaser_discovers_standard_register_without_a_completion_log(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            output = root / "discovery_output"
+            standard = output / "non-laserscan/migration_master_register.xlsx"
+            legacy = output / "optimized_migration/migration_master_register.xlsx"
+            with (patch("backend.server.PROJECT_ROOT", root), patch("backend.server.EXPLICIT_EMAT", False),
+                  patch("backend.server.EXPLICIT_OUTPUT_ROOT", str(legacy.parent))):
+                self.assertEqual(nonlaser_repository().register_path, standard)
+                self.assertFalse(nonlaser_repository().health()["ok"])
+                for register in (legacy, standard):
+                    register.parent.mkdir(parents=True)
+                    book = Workbook()
+                    book.active.title = "Contract Register"
+                    book.active.append(["contract_id", "status"])
+                    book.active.append([register.parent.name, "PASSED"])
+                    book.save(register)
+                self.assertEqual(nonlaser_repository().register_path, standard)
+                self.assertEqual(nonlaser_repository().jobs()[0]["contract_id"], "non-laserscan")
+                standard.with_name("migration_errors.txt").write_text("DIGDB run started today", encoding="utf-8")
+                self.assertTrue(nonlaser_repository().summary()["checkpointOnly"])
+
     def test_emat_picks_the_latest_completed_run_within_its_dataset(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -208,7 +230,7 @@ class RepositoryTests(unittest.TestCase):
                 archive.parent.mkdir()
                 workbook.save(archive)
                 archive.with_name("migration_errors.txt").write_text("Run finished yesterday", encoding="utf-8")
-                self.assertEqual(emat_repository().register_path, archive)
+                self.assertEqual(emat_repository().register_path, canonical)
                 log.write_text("DIGDB run started today\nRun finished today", encoding="utf-8")
                 self.assertEqual(emat_repository().register_path, canonical)
                 self.assertFalse(emat_repository().summary()["checkpointOnly"])
