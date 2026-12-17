@@ -4,11 +4,41 @@ import unittest
 
 from openpyxl import Workbook
 
-from digdb.laserscan import _bindings, _ili_run_metadata, _match_status, _plan
+from digdb.laserscan import SourceCell, _bindings, _ili_run_metadata, _match_status, _plan
+from digdb.laserscan_pdf import PdfCover
 from tests.test_laserscan_pdf import key
 
 
 class LaserScanReassessmentTests(unittest.TestCase):
+    def test_pipeline_metadata_stays_with_the_contract_that_identifies_it(self):
+        specs = [dict(target_col=col, target_name=label, laser_source=label, category="direct", laser_rule=None)
+                 for col, label in ((5, "Client"), (6, "Pipeline"), (9, "PPS"), (12, "Report Date"))]
+        metadata = {5: SourceCell("Information", 1, 2, "Client", "Report client"),
+                    6: SourceCell("Information", 2, 2, "Pipeline", "Report pipeline"),
+                    9: SourceCell("Information", 3, 2, "PPS", "451970_30F"),
+                    12: SourceCell("LPIT Summary", 4, 2, "Report Date", "2023-01-01")}
+        pdf_path = Path("companion.pdf")
+        records = [SimpleNamespace(source_workbook=Path("listing.xlsm"), source_sheet="Source Data Individual box",
+                                   source_excel_row=i, record_id=f"row-{i}", contract_id=pps,
+                                   bindings={9: 1, 12: 2}, headers=("PPS", "Report Date"),
+                                   values=(pps, "2023-02-02"), laser_extra={}, laser_metadata=metadata,
+                                   laser_pdf=pdf, laser_pdf_conflict=None, laser_path_contract="451970_30F",
+                                   laser_listed_contract="451970_30F")
+                   for i, (pps, pdf) in enumerate((
+                       ("451790_30F", PdfCover(pdf_path, "Cover parsed", "451790_30F", {5: ("Client", "PDF client")})),
+                       ("451970_30F", None)), 4)]
+        common = {"match_key": key, "_numeric": float, "NUMERIC_TARGET_COLUMNS": set(), "TARGET_START_ROW": 6,
+                  "CALCULATED_COLUMNS": set(), "PERFORMANCE_OUTPUT_COLS": {}, "normalise_contract_id": str,
+                  "parse_explicit_date": str, "plan_performance_writes": lambda *args: ([], [], 0.9)}
+        result = _plan(records, {"specs": specs, "dropdown_values": {8: set(), 52: set()}}, common, None)
+        writes = result["writes"]
+        self.assertEqual([writes[6, col]["value"] for col in (5, 6, 9, 12)],
+                         ["PDF client", None, "451790_30F", "2023-02-02"])
+        self.assertEqual([writes[7, col]["value"] for col in (5, 6, 9, 12)],
+                         ["Report client", "Report pipeline", "451970_30F", "2023-02-02"])
+        conflict = next(item for item in result["reviews"] if item["issue_code"] == "LASERSCAN_EXCEL_CONTRACT_CONFLICT")
+        self.assertEqual((conflict["target_row"], conflict["source_value"]), (6, "451970_30F"))
+
     def test_lpit_summary_keeps_labelled_textual_report_date_and_tool(self):
         book = Workbook()
         tab = book.active

@@ -22,7 +22,7 @@ from digdb.source_paths import source_root
 
 
 MAPPING_NAME = "LaserScan old vs new correlation mapping.xlsx"
-NOTEBOOK_VERSION = "laserscan-1.4"
+NOTEBOOK_VERSION = "laserscan-1.5"
 BASE_NOTEBOOK = "digdb_discovery_cleansing_and_migration_sizing_v5_85-full-migration.ipynb"
 SHARED_CELLS = ("migration-01", "migration-03", "migration-05", "migration-07",
                 "migration-09", "migration-11", "migration-13", "migration-15")
@@ -660,8 +660,9 @@ def _plan(records, authorities, common, proximity_unit):
         if contract and record.laser_path_contract and record.laser_path_contract != contract:
             review(9, f"Row contract retained. Report path identifies {record.laser_path_contract}.")
         if contract and listed_contract and listed_contract != contract:
-            review(9, f"Row contract retained. Excel report information identifies {listed_contract}.",
+            review(9, f"Row contract retained. Workbook-level Excel metadata identifies {listed_contract} and was withheld.",
                    metadata[9], "LASERSCAN_EXCEL_CONTRACT_CONFLICT")
+            metadata = {}
         if conflicting := record.laser_pdf_conflict:
             cell = SourceCell(None, None, None, "Contract on cover", conflicting.contract, conflicting.path, 1)
             review(9, f"Companion PDF identifies {conflicting.contract} and workbook identifies {contract}; PDF metadata ignored.",
@@ -679,6 +680,8 @@ def _plan(records, authorities, common, proximity_unit):
                 else:
                     put(10, inches, "Pipeline diameter in inches from the contract suffix", source.get(9))
         for col in (5, 6, 7, 12, 27):
+            if col in values:
+                continue
             cell = extra.get("grade") if col == 27 else None
             cell = cell if cell and _is_present(cell.value) else metadata.get(col)
             if col == 12 and cell:
