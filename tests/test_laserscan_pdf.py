@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from openpyxl import Workbook
 
-from digdb.laserscan import STATUS_HEADER, _extract, _spec_type, _technology
+from digdb.laserscan import STATUS_HEADER, _contract_from_cell, _extract, _spec_type, _technology
 from digdb.laserscan_pdf import _body_fields, companion_candidates, parse_cover
 
 
@@ -16,6 +16,15 @@ def key(value):
 
 
 class LaserScanCoverTests(unittest.TestCase):
+    def test_pps_prefix_is_recognized_only_in_unambiguous_mlv_run_labels(self):
+        normalise = lambda value: str(value) if re.fullmatch(r"\d{6}_[A-Z0-9]+", str(value)) else None
+        for suffix in ("_MLV105_11_NPS", "_MLV105_11_NPS8"):
+            run = "453373_30B" + suffix + "  "
+            self.assertEqual(_contract_from_cell(run, normalise, run_label=True), "453373_30B")
+            self.assertIsNone(_contract_from_cell(run, normalise))
+        for run in ("X453373_30B_MLV105_11_NPS", "453373_30B_ABC", "453373_30B_MLV105_451617_30C"):
+            self.assertIsNone(_contract_from_cell(run, normalise, run_label=True))
+
     def test_body_stations_keep_reported_order_and_reject_another_contract(self):
         another_job = """Baker Hughes Job Number 453373-12B
 Launch Site A

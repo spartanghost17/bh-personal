@@ -4,7 +4,7 @@ from collections import Counter, defaultdict
 from math import isclose
 from pathlib import Path
 
-from openpyxl import Workbook
+from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
@@ -150,6 +150,88 @@ def build_2021_review(data_root, destination):
                     cell.data_type = "s"
                 if isinstance(cell.value, float):
                     cell.number_format = "0.00##"
+    destination = Path(destination)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    result.save(destination)
+    return destination
+
+
+KMI_LISTING = "KMI Q3 2023 MFL3 Laser Scan Reassessed Performance Including AP and tolerances applied.xlsm"
+KMI_CORRELATION = "KM Q1-Q2-Q3 2023 Excavation Results Correlation.xlsm"
+KMI_REVIEW_NAME = "2023 KMI LaserScan review candidates.xlsx"
+
+
+def build_kmi_review(data_root, destination):
+    """Retain the mixed KMI LS listing and the independent correlation evidence for review."""
+    sources = list((Path(data_root) / "2023").rglob(KMI_LISTING))
+    if not sources:
+        return None
+    if len(sources) != 1:
+        raise ValueError("More than one KMI LaserScan listing found; confirm which listing to stage")
+    source = sources[0].resolve()
+    companion = source.with_name(KMI_CORRELATION)
+    compare_by_key = defaultdict(list)
+    if companion.is_file():
+        book = load_workbook(companion, read_only=True, data_only=True)
+        try:
+            tab = book["Excavation Correlation (MFL3)"]
+            header = next(tab.iter_rows(min_row=4, max_row=4, max_col=46, values_only=True))
+            expected = {7: "ge contract#", 13: "vendor", 24: "actual peak depth", 30: "defect pof category", 45: "peak depth"}
+            if any(not _key(header[index]).startswith(label) for index, label in expected.items()):
+                raise ValueError("KMI correlation headers changed; confirm the depth and POF cross-check")
+            for row_no, row in enumerate(tab.iter_rows(min_row=5, max_col=46, values_only=True), 5):
+                if _key(row[13]) in {"laserscan", "laser scan"}:
+                    compare_by_key[row[24], row[45], _key(row[30])].append((row_no, row[7]))
+        finally:
+            book.close()
+
+    book = load_workbook(source, read_only=True, data_only=True)
+    try:
+        tab = book["DigCom Output LS"]
+        header = next(tab.iter_rows(min_row=2, max_row=2, max_col=25, values_only=True))
+        expected = {2: "PipeIm ID", 5: "Comp Depth", 6: "Comp Length", 7: "Comp Width",
+                    11: "Ref Depth", 12: "Ref Length", 13: "Ref Width", 14: "POF Class", 15: "Defect Class"}
+        if any(_key(header[index]) != _key(label) for index, label in expected.items()):
+            raise ValueError("KMI DigCom Output LS headers changed; review the mapping before staging")
+        entries = [(row_no, row) for row_no, row in enumerate(
+            tab.iter_rows(min_row=3, max_col=25, values_only=True), 3) if any(_key(v) for v in row[:16])]
+    finally:
+        book.close()
+    counts = Counter((row[11], row[5], _key(row[14])) for _, row in entries)
+    result = Workbook()
+    rules = result.active
+    rules.title = "Source and rules"
+    rules.append(["Evidence", "Rule"])
+    rules.append(["Original listing", str(source)])
+    rules.append(["Correlation workbook", str(companion) if companion.is_file() else None])
+    rules.append(["Listing scope", "DigCom Output LS only. Additional points and the combined tab are excluded."])
+    rules.append(["Cross-check", "Compare Ref depth, Comp depth and POF class with field depth, ILI depth and POF in the correlation workbook."])
+    matching = sum(min(count, len(compare_by_key[key])) for key, count in counts.items())
+    rules.append(["Rows with matching depth/POF evidence", matching])
+    rules.append(["Review", "Confirm PPS, row identities, Comp/Ref roles and measurement units before template conversion."])
+    sheet = result.create_sheet("Laser-tagged candidates")
+    sheet.append(["DigCom LS row", "Candidate correlation rows", "Correlation PPS as listed", "Evidence match",
+                  *[v or f"Source column {get_column_letter(i)}" for i, v in enumerate(header, 1)]])
+    for row_no, row in entries:
+        key = (row[11], row[5], _key(row[14]))
+        candidates = compare_by_key[key]
+        evidence = ("Unique depth and POF signature" if len(candidates) == counts[key] == 1 else
+                    "Shared depth and POF signature; confirm identity" if candidates else "No corresponding correlation row identified")
+        sheet.append([row_no, ", ".join(str(index) for index, _ in candidates) or None,
+                      ", ".join(sorted({str(pps) for _, pps in candidates if pps})) or None, evidence, *row])
+    for tab in result:
+        tab.freeze_panes = "B2"
+        tab.auto_filter.ref = tab.dimensions
+        for cell in tab[1]:
+            cell.fill = PatternFill("solid", fgColor="183A56")
+            cell.font = Font(bold=True, color="FFFFFF")
+            cell.alignment = Alignment(wrap_text=True)
+            tab.column_dimensions[cell.column_letter].width = max(20, min(45, len(str(cell.value)) + 6))
+        for row in tab.iter_rows(min_row=2):
+            for cell in row:
+                if cell.data_type == "f":
+                    cell.data_type = "s"
+    rules.column_dimensions["B"].width = 110
     destination = Path(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
     result.save(destination)

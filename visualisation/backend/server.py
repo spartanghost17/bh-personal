@@ -41,6 +41,7 @@ from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import column_index_from_string, get_column_letter
 
 from digdb.source_paths import local_source_path, source_relative_path, source_root
+from digdb.laserscan_archive import KMI_REVIEW_NAME
 
 if __package__:
     from .audit_reader import open_audit
@@ -1430,7 +1431,7 @@ class MigrationRepository:
 
     def build_emma_review_tree(
         self, destination: Path, *, emat: MigrationRepository | None = None, staged_laserscan: Path | None = None,
-        mapping_review: Path | None = None, laser_only: bool = False,
+        staged_kmi: Path | None = None, mapping_review: Path | None = None, laser_only: bool = False,
     ) -> Path:
         destination = destination.resolve()
         destination.parent.mkdir(parents=True, exist_ok=True)
@@ -1522,22 +1523,29 @@ class MigrationRepository:
                 individual.append(row)
                 combined.append(row)
             individual.save(folder / f"{contract}_migration_findings.xlsx")
-        if staged_laserscan is not None and staged_laserscan.is_file():
-            review = load_workbook(staged_laserscan, read_only=True)
+        for staged_review, year in ((staged_laserscan, "2021"), (staged_kmi, "2023")):
+            if staged_review is None or not staged_review.is_file():
+                continue
+            review = load_workbook(staged_review, read_only=True)
             try:
-                original = local_source_path(review["Source and rules"]["B2"].value, PROJECT_ROOT)
+                rules = review["Source and rules"]
+                original = local_source_path(rules["B2"].value, PROJECT_ROOT)
+                originals = [original]
+                if year == "2023" and (companion := rules["B3"].value):
+                    originals.append(local_source_path(companion, PROJECT_ROOT))
             finally:
                 review.close()
-            prefix = staging / "laserscan" / "review-items" / "2021"
+            prefix = staging / "laserscan" / "review-items" / year
             source_label = bounded_migration_folder_name(original.stem, 45)
             folder = prefix / source_label / "source-review"
             folder.mkdir(parents=True)
-            original_name = bounded_migration_folder_name(original.stem, 45) + original.suffix
-            if original.is_file():
-                shutil.copy2(original, folder / original_name)
-            else:
-                print(f"[Emma review] Original for the staged LaserScan workbook is unavailable: {original}", flush=True)
-            shutil.copy2(staged_laserscan, folder / staged_laserscan.name)
+            for source in originals:
+                original_name = bounded_migration_folder_name(source.stem, 45) + source.suffix
+                if source.is_file():
+                    shutil.copy2(source, folder / original_name)
+                else:
+                    print(f"[Emma review] Original for the staged LaserScan workbook is unavailable: {source}", flush=True)
+            shutil.copy2(staged_review, folder / staged_review.name)
         print("[Emma review] Building combined findings workbook", flush=True)
         combined.save(staging / "DIGDB_migration_handoff.xlsx")
         if mapping_review is not None and mapping_review.is_file():
@@ -1548,6 +1556,7 @@ class MigrationRepository:
             "Open the File Summary and Findings tabs for the outcome of each source, including jobs held before a workbook could be created.\n"
             "Each contract folder contains the original workbook, its migrated workbook when available, and a styled .xlsx findings workbook.\n"
             "When available, the 2021 LaserScan source-review folder includes staged evidence for the mixed Enbridge workbook. Those rows are pending approval for template conversion.\n"
+            "The 2023 LaserScan source-review folder includes the mixed KMI listing and correlation cross-check when available. PPS and units require confirmation.\n"
             "If the original and migrated filenames would collide, the original is prefixed original__.\n"
             "Very long original filenames or folder names are shortened with a stable hash to keep Windows paths usable. The register preserves the original name.\n"
             "Open DIGDB_migration_handoff.xlsx for the complete filterable register.\n",
@@ -1692,6 +1701,7 @@ def build_emma_review(project_root: Path, registers: dict[str, Path]) -> Path:
         project_root / "discovery_output" / "emma-review",
         emat=emat,
         staged_laserscan=(emat or primary).staged_laserscan_path if laser is not None else None,
+        staged_kmi=laser.parent / "2023" / KMI_REVIEW_NAME if laser is not None else None,
         mapping_review=nonlaser.parent / "migration_mapping_review.xlsx" if nonlaser else None,
         laser_only=nonlaser is None,
     )

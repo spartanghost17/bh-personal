@@ -22,7 +22,7 @@ from digdb.source_paths import source_root
 
 
 MAPPING_NAME = "LaserScan old vs new correlation mapping.xlsx"
-NOTEBOOK_VERSION = "laserscan-1.5"
+NOTEBOOK_VERSION = "laserscan-1.6"
 BASE_NOTEBOOK = "digdb_discovery_cleansing_and_migration_sizing_v5_85-full-migration.ipynb"
 SHARED_CELLS = ("migration-01", "migration-03", "migration-05", "migration-07",
                 "migration-09", "migration-11", "migration-13", "migration-15")
@@ -102,11 +102,18 @@ class SourceCell:
     page: int | None = None
 
 
-def _contract_from_cell(value, normalise):
+def _contract_from_cell(value, normalise, *, run_label=False):
     canonical = normalise(value)
     if canonical:
         return canonical
-    match = PPS_ID.fullmatch(str(value or "").strip())
+    text = str(value or "").strip()
+    match = PPS_ID.fullmatch(text)
+    if match is None and run_label:
+        # LPIT Run Number may append a named mainline valve location to the PPS.
+        prefix = PPS_ID.match(text)
+        if (prefix and re.fullmatch(r"_MLV\d+(?:_[A-Z0-9]+)+", text[prefix.end():], re.I)
+                and len(list(PPS_ID.finditer(text))) == 1):
+            match = prefix
     return f"{match[1]}_{match[2].upper()}" if match else None
 
 
@@ -420,7 +427,8 @@ def _extract(path, authorities, common, data_root, sibling_pdfs=()):
                     if status not in {"matched", "false negative", "false positive", "feature of interest"}:
                         continue
                 raw_contract = get(bindings.get(9))
-                explicit = _contract_from_cell(raw_contract, common["normalise_contract_id"])
+                explicit = _contract_from_cell(raw_contract, common["normalise_contract_id"],
+                                               run_label=bool(bindings.get(9)) and key(headers[bindings[9] - 1]) == "run number")
                 listed_contract = _contract_from_cell(
                     metadata[9].value, common["normalise_contract_id"]
                 ) if 9 in metadata else None
@@ -648,7 +656,13 @@ def _plan(records, authorities, common, proximity_unit):
         contract = record.contract_id or None
         listed_contract = getattr(record, "laser_listed_contract", None)
         put(9, contract, "Source contract/job number")
-        if contract and _contract_from_cell(raw.get(9), common["normalise_contract_id"]) is None:
+        raw_pps = _contract_from_cell(raw.get(9), common["normalise_contract_id"]) if contract else None
+        if (contract and raw_pps is None and 9 in source and key(source[9].header) == "run number"
+                and _contract_from_cell(raw.get(9), common["normalise_contract_id"], run_label=True) == contract):
+            put(9, contract, "PPS prefix of the explicitly labelled Run Number", source[9])
+            review(9, "PPS extracted from a run label with an additional mainline valve location suffix; confirm during review.",
+                   source[9], "LASERSCAN_RUN_LABEL_PPS")
+        elif contract and raw_pps is None:
             if listed_contract == contract:
                 put(9, contract, "Contract from the labelled Excel report information", metadata[9])
             elif pdf:

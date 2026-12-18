@@ -332,6 +332,12 @@ class RepositoryTests(unittest.TestCase):
                         review.active.title = "Source and rules"
                         review.active["B2"] = str(root / "unavailable-mixed.xlsb")
                         review.save(staged)
+                        kmi = register.parent / "2023" / "2023 KMI LaserScan review candidates.xlsx"
+                        kmi.parent.mkdir()
+                        review.active["B2"] = str(origin)
+                        review.active["B3"] = str(root / "data/2023/Non-LaserScan/companion.xlsm")
+                        Workbook().save(review.active["B3"].value)
+                        review.save(kmi)
 
                 registers = resolve_emma_registers(root, require_both=False)
                 self.assertEqual(list(registers), [kind for kind, _ in expected])
@@ -343,6 +349,10 @@ class RepositoryTests(unittest.TestCase):
                     self.assertTrue((findings / f"{contract}_migration_findings.xlsx").is_file())
                 if include_laser:
                     self.assertEqual(len(list(destination.rglob("2021 LaserScan review candidates.xlsx"))), 1)
+                    staged_kmi = next(destination.rglob("2023 KMI LaserScan review candidates.xlsx"))
+                    self.assertEqual(staged_kmi.parent.parent.parent.name, "2023")
+                    self.assertTrue((staged_kmi.parent / "mixed.xlsm").is_file())
+                    self.assertTrue((staged_kmi.parent / "companion.xlsm").is_file())
                 handoff = load_workbook(destination / "DIGDB_migration_handoff.xlsx", read_only=True, data_only=True)
                 try:
                     self.assertEqual([row["Type"] for row in row_dicts(handoff["File Summary"])],
